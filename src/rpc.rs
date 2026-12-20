@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,8 @@ pub type Shared = Arc<Mutex<Chain>>;
 const MAX_BODY: usize = 512 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 const WORKERS: usize = 16;
+
+static STARTED: OnceLock<u64> = OnceLock::new();
 
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 }
 
@@ -79,6 +81,8 @@ fn status(c: &Chain) -> Value {
         "minFee": c.min_fee.to_string(), "minFeeAbm": fmt_abm(c.min_fee), "consensus": "Proof of Authority",
         "validators": c.validators().iter().map(|v| v.address().to_string()).collect::<Vec<_>>(),
         "engine": concat!("abium-chain/", env!("CARGO_PKG_VERSION")),
+        "genesisHash": c.meta(0).map(|m| to_hex(&m.hash)), "startedAt": STARTED.get().copied(),
+        "blockTimeMs": c.genesis.block_time_ms, "emptyBlockMs": c.genesis.empty_block_ms,
     })
 }
 
@@ -140,6 +144,26 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
             let offset = num_param(p.get(2), 0, 1_000_000) as usize;
             Ok(json!(c.address_txs(&a, limit, offset).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
         }
+        // Транзакции по дням (UTC) за последние N дней: [{ day: "2026-12-20", txs, blocks }]
+        "abm_txChart" => {
+            let days = num_param(p.first(), 7, 90);
+            let today = now_ms() / 86_400_000;
+            let from = today.saturating_sub(days - 1);
+            let mut buckets = vec![(0u64, 0u64); days as usize];
+            let mut h = c.height();
+            loop {
+                let Some(m) = c.meta(h) else { break };
+                let d = m.timestamp_ms / 86_400_000;
+                if d < from { break; }
+                if d <= today && h > 0 { let b = &mut buckets[(d - from) as usize]; b.0 += m.tx_count as u64; b.1 += 1; }
+                if h == 0 { break; }
+                h -= 1;
+            }
+            Ok(json!(buckets.iter().enumerate().map(|(i, (txs, blocks))| {
+                let day = from + i as u64;
+                json!({ "day": civil(day), "txs": txs, "blocks": blocks })
+            }).collect::<Vec<_>>()))
+        }
         "abm_validateAddress" => Ok(json!(p.first().and_then(|v| v.as_str()).map(|s| Address::parse(s).is_ok()).unwrap_or(false))),
         "abm_sendTx" => {
             let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("ожидается подписанная транзакция в hex"))?;
@@ -149,6 +173,20 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         }
         _ => Err(RpcErr(-32601, format!("неизвестный метод {method}"))),
     }
+}
+
+/// Дни от 1970-01-01 → "ГГГГ-ММ-ДД" (алгоритм Хиннанта, без сторонних библиотек).
+fn civil(days: u64) -> String {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn handle_one(chain: &Shared, req: &Value) -> Option<Value> {
@@ -215,6 +253,7 @@ fn serve_conn(chain: &Shared, mut s: TcpStream) {
 /// Запустить RPC: фиксированный пул потоков, соединения — через очередь (не плодим потоки под нагрузкой).
 pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    let _ = STARTED.set(now_ms());
     let (tx, rx) = mpsc::sync_channel::<TcpStream>(256);
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..WORKERS {
@@ -228,4 +267,14 @@ pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
         if tx.try_send(s).is_err() { /* очередь полна — соединение сбрасываем */ }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn civil_dates() {
+        assert_eq!(super::civil(0), "1970-01-01");
+        assert_eq!(super::civil(20_807), "2026-12-20");
+        assert_eq!(super::civil(11_016), "2000-02-29");
+    }
 }
