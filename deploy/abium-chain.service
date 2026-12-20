@@ -1,0 +1,22 @@
+[Unit]
+Description=Abium Chain — собственный блокчейн Abium (Rust), тестовый запуск рядом со старой нодой
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=abium
+Group=abium
+WorkingDirectory=/opt/abium/chain
+ExecStart=/opt/abium/chain/bin/abium run --data /opt/abium/chain/data --genesis /opt/abium/chain/genesis.json --key /opt/abium/chain/keys/validator.json --rpc 127.0.0.1:8645
+LoadCredential=abium-chain-keypass:/etc/abium/chain-keypass
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/abium/chain/data
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
