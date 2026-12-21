@@ -78,7 +78,7 @@ fn status(c: &Chain) -> Value {
         "height": h, "headHash": to_hex(&head.hash), "headTimestamp": head.timestamp_ms,
         "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
         "accounts": c.state.accounts(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
-        "minFee": c.min_fee.to_string(), "minFeeAbm": fmt_abm(c.min_fee), "consensus": "Proof of Authority",
+        "minFee": c.min_fee.to_string(), "minFeeAbm": fmt_abm(c.min_fee), "consensus": "BFT, 2/3+ голосов валидаторов",
         "validators": c.validators().iter().map(|v| v.address().to_string()).collect::<Vec<_>>(),
         "engine": concat!("abium-chain/", env!("CARGO_PKG_VERSION")),
         "genesisHash": c.meta(0).map(|m| to_hex(&m.hash)), "startedAt": STARTED.get().copied(),
