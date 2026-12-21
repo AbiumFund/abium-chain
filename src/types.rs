@@ -8,7 +8,7 @@ pub const DECIMALS: u32 = 18;
 pub const UNIT: u128 = 10u128.pow(DECIMALS);
 pub const MEMO_MAX: usize = 256;
 pub const TX_VERSION: u8 = 1;
-pub const BLOCK_VERSION: u8 = 1;
+pub const BLOCK_VERSION: u8 = 2;
 
 /// Перевод ABM. Подписывается отправителем; адрес отправителя выводится из его открытого ключа.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,8 +93,13 @@ impl Header {
     pub fn hash(&self) -> Hash { hash("block", &self.encode()) }
 }
 
+/// Подтверждение блока валидатором (предкоммит в раунде `round`). Набор таких подписей — сертификат коммита:
+/// блок финален, когда их ≥ 2/3 валидаторов. Не входит в хеш блока, поэтому не меняет его идентификатор.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Block { pub header: Header, pub sig: [u8; 64], pub txs: Vec<SignedTx> }
+pub struct CommitSig { pub voter: PublicKey, pub round: u32, pub sig: [u8; 64] }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block { pub header: Header, pub sig: [u8; 64], pub txs: Vec<SignedTx>, pub commit: Vec<CommitSig> }
 
 impl Block {
     pub fn hash(&self) -> Hash { self.header.hash() }
@@ -102,6 +107,8 @@ impl Block {
         let mut w = Writer::new();
         w.fixed(&self.header.encode()).fixed(&self.sig).varint(self.txs.len() as u64);
         for t in &self.txs { w.bytes(&t.encode()); }
+        w.varint(self.commit.len() as u64);
+        for c in &self.commit { w.fixed(&c.voter.0).u32(c.round).fixed(&c.sig); }
         w.finish()
     }
     pub fn decode(data: &[u8]) -> Result<Self, DecodeError> {
@@ -112,8 +119,12 @@ impl Block {
         if n != header.tx_count as usize { return Err(DecodeError("число транзакций не совпадает с заголовком")); }
         let mut txs = Vec::with_capacity(n.min(100_000));
         for _ in 0..n { txs.push(SignedTx::decode(r.bytes(1 << 16)?)?); }
+        let m = r.varint()? as usize;
+        if m > 100_000 { return Err(DecodeError("слишком много подписей коммита")); }
+        let mut commit = Vec::with_capacity(m.min(1024));
+        for _ in 0..m { commit.push(CommitSig { voter: PublicKey(r.fixed()?), round: r.u32()?, sig: r.fixed()? }); }
         r.end()?;
-        Ok(Block { header, sig, txs })
+        Ok(Block { header, sig, txs, commit })
     }
     pub fn verify_signature(&self) -> bool { self.header.proposer.verify(&hash("block-sign", &self.header.encode()), &self.sig) }
     pub fn sign_header(header: &Header, key: &Keypair) -> [u8; 64] { key.sign(&hash("block-sign", &header.encode())) }
@@ -175,7 +186,7 @@ mod tests {
         let header = Header { chain_id: 7177, height: 1, prev: [0; 32], timestamp_ms: 5, tx_root: merkle_root(&txs.iter().map(|t| t.id()).collect::<Vec<_>>()),
             state_root: [1; 32], tx_count: 2, proposer: k.public() };
         let sig = Block::sign_header(&header, &k);
-        let b = Block { header, sig, txs };
+        let b = Block { header, sig, txs, commit: vec![] };
         assert!(b.verify_signature());
         assert_eq!(Block::decode(&b.encode()).unwrap(), b);
     }

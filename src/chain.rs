@@ -5,7 +5,7 @@ use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
 use crate::mempool::{Mempool, PoolError};
 use crate::state::{State, TxError};
 use crate::store::BlockFile;
-use crate::types::{merkle_root, parse_abm, Block, Header, SignedTx};
+use crate::types::{merkle_root, parse_abm, Block, CommitSig, Header, SignedTx};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -96,7 +96,7 @@ impl Genesis {
         let id = hash("genesis", serde_json::to_string(self).unwrap().as_bytes());
         let header = Header { chain_id: self.chain_id, height: 0, prev: id, timestamp_ms: self.timestamp_ms, tx_root: merkle_root(&[]),
             state_root: state.root(), tx_count: 0, proposer: PublicKey([0; 32]) };
-        Block { header, sig: [0; 64], txs: vec![] }
+        Block { header, sig: [0; 64], txs: vec![], commit: vec![] }
     }
 }
 
@@ -130,8 +130,11 @@ impl Chain {
     pub fn meta(&self, h: u64) -> Option<&BlockMeta> { self.metas.get(h as usize) }
     pub fn validators(&self) -> &[PublicKey] { &self.validators }
     pub fn total_txs(&self) -> u64 { self.total_txs }
-    /// Чей черёд выпускать блок с этой высотой.
-    pub fn proposer_for(&self, height: u64) -> PublicKey { self.validators[(height % self.validators.len() as u64) as usize] }
+    /// Чей черёд предлагать блок на этой высоте в этом раунде (по кругу). Раунд > 0 — если предыдущий предложитель молчит.
+    pub fn proposer_for_round(&self, height: u64, round: u32) -> PublicKey {
+        self.validators[((height + round as u64) % self.validators.len() as u64) as usize]
+    }
+    pub fn proposer_for(&self, height: u64) -> PublicKey { self.proposer_for_round(height, 0) }
 
     pub fn block(&self, h: u64) -> Option<Block> {
         self.store.read(h as usize).ok().flatten().and_then(|b| Block::decode(&b).ok())
@@ -170,20 +173,17 @@ impl Chain {
         self.mempool.add(tx, &self.state).map_err(ChainError::Pool)
     }
 
-    /// Выпустить блок, если сейчас черёд этого валидатора. Транзакции, не прошедшие исполнение, выбрасываются из очереди.
-    pub fn produce(&mut self, key: &Keypair, now_ms: u64) -> Result<Option<Block>, ChainError> {
+    /// Собрать блок на следующую высоту из мемпула, без записи. Консенсус вызывает это у предлагающего валидатора.
+    /// Транзакции, которые не проходят исполнение, в блок не попадают (их уберёт prune после коммита).
+    pub fn build_block(&self, key: &Keypair, now_ms: u64) -> Block {
         let height = self.height() + 1;
-        if self.proposer_for(height) != key.public() { return Ok(None); }
         let ts = now_ms.max(self.head().timestamp_ms + 1);
         let candidates = self.mempool.select(&self.state, self.genesis.max_block_txs as usize);
         let mut state = self.state.clone();
         let mut included = Vec::with_capacity(candidates.len());
         for t in candidates {
             // подпись проверена при приёме в очередь (submit) — второй раз не проверяем
-            match state.apply_with(&t, self.genesis.chain_id, self.min_fee, key.address(), false) {
-                Ok(()) => included.push(t),
-                Err(_) => self.mempool.evict(&t),
-            }
+            if state.apply_with(&t, self.genesis.chain_id, self.min_fee, key.address(), false).is_ok() { included.push(t); }
         }
         let header = Header {
             chain_id: self.genesis.chain_id, height, prev: self.head().hash, timestamp_ms: ts,
@@ -191,24 +191,30 @@ impl Chain {
             tx_count: included.len() as u32, proposer: key.public(),
         };
         let sig = Block::sign_header(&header, key);
-        let block = Block { header, sig, txs: included };
-        // свой блок уже исполнен выше: пишем на диск и подключаем без повторного исполнения
-        self.store.append(&block.encode())?;
-        self.state = state;
-        self.index(&block);
-        self.mempool.prune(&self.state);
-        Ok(Some(block))
+        Block { header, sig, txs: included, commit: vec![] }
     }
 
-    /// Полная проверка блока и подключение к цепочке. `persist` — записать на диск (при чтении с диска — нет).
-    pub fn connect(&mut self, b: &Block, persist: bool) -> Result<(), ChainError> {
+    /// Выпустить блок единственным валидатором сети (без голосования). Для сети из одной ноды.
+    pub fn produce(&mut self, key: &Keypair, now_ms: u64) -> Result<Option<Block>, ChainError> {
+        if self.validators.len() != 1 || self.proposer_for(self.height() + 1) != key.public() { return Ok(None); }
+        let mut b = self.build_block(key, now_ms);
+        // один валидатор — его предкоммит и есть сертификат коммита
+        let v = crate::consensus::sign_vote(key, crate::consensus::Kind::Precommit, b.header.height, 0, Some(b.hash()));
+        b.commit = vec![CommitSig { voter: v.voter, round: 0, sig: v.sig }];
+        self.connect(&b, true)?;
+        Ok(Some(b))
+    }
+
+    /// Полная проверка блока относительно текущей цепочки. Ничего не меняет; возвращает состояние после блока.
+    /// Кто вправе предлагать блок в данном раунде, проверяет консенсус: здесь — только что он валидатор.
+    pub fn validate(&self, b: &Block) -> Result<State, ChainError> {
         let h = &b.header;
         let bad = |s: &str| Err(ChainError::Invalid(format!("#{}: {s}", h.height)));
         if h.chain_id != self.genesis.chain_id { return bad("другая сеть"); }
         if h.height != self.height() + 1 { return bad("не следующая высота"); }
         if h.prev != self.head().hash { return bad("не продолжает текущую цепочку"); }
         if h.timestamp_ms <= self.head().timestamp_ms { return bad("время блока не растёт"); }
-        if h.proposer != self.proposer_for(h.height) { return bad("выпущен не тем валидатором"); }
+        if !self.validators.contains(&h.proposer) { return bad("предложил не валидатор"); }
         if !b.verify_signature() { return bad("подпись валидатора не сходится"); }
         if h.tx_count as usize != b.txs.len() || h.tx_count > self.genesis.max_block_txs { return bad("неверное число транзакций"); }
         if merkle_root(&b.txs.iter().map(|t| t.id()).collect::<Vec<_>>()) != h.tx_root { return bad("tx_root не сходится"); }
@@ -217,6 +223,16 @@ impl Chain {
             state.apply(t, self.genesis.chain_id, self.min_fee, h.proposer.address()).map_err(|e| ChainError::Invalid(format!("#{}: транзакция {}: {e}", h.height, to_hex(&t.id()))))?;
         }
         if state.root() != h.state_root { return bad("state_root не сходится"); }
+        Ok(state)
+    }
+
+    /// Подключить проверенный блок. `persist` — записать на диск (при чтении с диска — нет).
+    /// Сертификат коммита проверяет консенсус до вызова; при чтении с диска он уже был проверен при записи.
+    pub fn connect(&mut self, b: &Block, persist: bool) -> Result<(), ChainError> {
+        if !crate::consensus::verify_commit(&self.validators, b) {
+            return Err(ChainError::Invalid(format!("#{}: сертификат коммита не сходится", b.header.height)));
+        }
+        let state = self.validate(b)?;
         if persist { self.store.append(&b.encode())?; }
         self.state = state;
         self.index(b);

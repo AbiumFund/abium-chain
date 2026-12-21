@@ -9,6 +9,7 @@
 
 pub mod chain;
 pub mod codec;
+pub mod consensus;
 pub mod crypto;
 pub mod keystore;
 pub mod mempool;
