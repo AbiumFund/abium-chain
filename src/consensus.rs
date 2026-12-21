@@ -13,13 +13,15 @@
 //! (что разослать, какой таймаут взвести, какой блок финален). Сеть и часы — снаружи.
 
 use crate::chain::Chain;
-use crate::codec::Writer;
+use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Hash, Keypair, PublicKey};
 use crate::types::{Block, CommitSig};
 use std::collections::{HashMap, HashSet};
 
 /// Сколько сообщений на будущие высоты держать в памяти (защита от переполнения мусором).
 const FUTURE_MAX: usize = 4096;
+/// Предел размера одного закодированного сообщения (блок целиком входит в предложение).
+pub const MAX_MSG: usize = 32 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -154,7 +156,7 @@ pub fn verify_commit(validators: &[PublicKey], block: &Block) -> bool {
     seen.len() >= quorum(validators.len())
 }
 
-fn msg_height(m: &Msg) -> u64 {
+pub fn msg_height(m: &Msg) -> u64 {
     match m {
         Msg::Proposal(p) => p.height,
         Msg::Vote(v) => v.height,
@@ -458,10 +460,84 @@ impl Engine {
     }
 }
 
+impl Msg {
+    /// Бинарный вид сообщения: по нему ноды обмениваются голосами и предложениями.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            Msg::Vote(v) => {
+                w.u8(1).u8(v.kind.tag()).u64(v.height).u32(v.round);
+                match v.block {
+                    Some(h) => {
+                        w.u8(1).fixed(&h);
+                    }
+                    None => {
+                        w.u8(0);
+                    }
+                }
+                w.fixed(&v.voter.0).fixed(&v.sig);
+            }
+            Msg::Proposal(p) => {
+                w.u8(2).u64(p.height).u32(p.round);
+                match p.pol_round {
+                    Some(r) => {
+                        w.u8(1).u32(r);
+                    }
+                    None => {
+                        w.u8(0);
+                    }
+                }
+                w.fixed(&p.proposer.0).bytes(&p.block.encode()).fixed(&p.sig);
+            }
+        }
+        w.finish()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Msg, DecodeError> {
+        let mut r = Reader::new(data);
+        let msg = match r.u8()? {
+            1 => {
+                let kind = match r.u8()? {
+                    1 => Kind::Prevote,
+                    2 => Kind::Precommit,
+                    _ => return Err(DecodeError("вид голоса")),
+                };
+                let height = r.u64()?;
+                let round = r.u32()?;
+                let block = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.fixed::<32>()?),
+                    _ => return Err(DecodeError("флаг блока в голосе")),
+                };
+                let voter = PublicKey(r.fixed::<32>()?);
+                let sig = r.fixed::<64>()?;
+                Msg::Vote(Vote { kind, height, round, block, voter, sig })
+            }
+            2 => {
+                let height = r.u64()?;
+                let round = r.u32()?;
+                let pol_round = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.u32()?),
+                    _ => return Err(DecodeError("флаг раунда в предложении")),
+                };
+                let proposer = PublicKey(r.fixed::<32>()?);
+                let block = Block::decode(r.bytes(MAX_MSG)?)?;
+                let sig = r.fixed::<64>()?;
+                Msg::Proposal(Proposal { height, round, pol_round, proposer, block, sig })
+            }
+            _ => return Err(DecodeError("вид сообщения консенсуса")),
+        };
+        r.end()?;
+        Ok(msg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chain::{Alloc, Genesis};
+    use crate::types::Header;
     use crate::codec::to_hex;
     use crate::crypto::Address;
     use crate::types::{parse_abm, SignedTx, Transaction, UNIT};
@@ -683,6 +759,28 @@ mod tests {
         assert!(b.commit.iter().all(|c| c.round == 1), "коммит должен быть в раунде 1");
         assert_eq!(b.header.proposer, pubs[1], "блок предложен в раунде 0 и перенесён в раунд 1");
         assert!(verify_commit(&pubs, &b));
+    }
+
+    #[test]
+    fn messages_roundtrip_and_keep_signatures() {
+        let k = Keypair::generate();
+        let v = sign_vote(&k, Kind::Precommit, 7, 2, Some([9; 32]));
+        match Msg::decode(&Msg::Vote(v).encode()).ok().expect("разбор голоса") {
+            Msg::Vote(b) => assert!(b.verify() && b.round == 2 && b.block == Some([9; 32])),
+            _ => panic!("не тот вид сообщения"),
+        }
+        let blk = Block {
+            header: Header { chain_id: 1, height: 7, prev: [0; 32], timestamp_ms: 5, tx_root: [0; 32], state_root: [0; 32], tx_count: 0, proposer: k.public() },
+            sig: [0; 64],
+            txs: vec![],
+            commit: vec![],
+        };
+        let p = Proposal::new(&k, 7, 2, Some(1), blk);
+        match Msg::decode(&Msg::Proposal(p).encode()).ok().expect("разбор предложения") {
+            Msg::Proposal(b) => assert!(b.verify() && b.pol_round == Some(1) && b.block.header.height == 7),
+            _ => panic!("не тот вид сообщения"),
+        }
+        assert!(Msg::decode(&[7]).is_err());
     }
 
     #[test]

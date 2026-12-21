@@ -13,6 +13,7 @@ pub mod consensus;
 pub mod crypto;
 pub mod keystore;
 pub mod mempool;
+pub mod net;
 pub mod rpc;
 pub mod state;
 pub mod store;
@@ -89,10 +90,13 @@ fn cmd_genesis(a: &Args) -> Result<(), String> {
         parse_abm(amt).ok_or(format!("неверная сумма {amt}"))?;
         Ok(Alloc { address: addr.into(), balance: amt.into() })
     }).collect::<Result<Vec<_>, String>>()?;
+    let num = |k: &str, d: u64| -> Result<u64, String> {
+        a.get(k).map(|s| s.parse::<u64>().map_err(|_| format!("--{k} — число"))).transpose().map(|v| v.unwrap_or(d))
+    };
     let g = Genesis {
         chain_id: a.get("chain-id").map(|s| s.parse().map_err(|_| "chain-id — число")).transpose()?.unwrap_or(7177),
         name: a.get("name").unwrap_or("Abium").into(), symbol: "ABM".into(), timestamp_ms: rpc::now_ms(),
-        block_time_ms: 1000, empty_block_ms: 30_000, max_block_txs: 10_000, min_fee: a.get("min-fee").unwrap_or("0.0001").into(),
+        block_time_ms: num("block-ms", 1000)?, empty_block_ms: num("empty-ms", 30_000)?, max_block_txs: 10_000, min_fee: a.get("min-fee").unwrap_or("0.0001").into(),
         validators, alloc,
     };
     g.validator_keys()?;
@@ -112,6 +116,19 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     eprintln!("abium: сеть {} (chain id {}), высота {}, проверено с диска за {:.2} с{}",
         chain.genesis.name, chain.genesis.chain_id, chain.height(), t0.elapsed().as_secs_f64(),
         if is_validator { format!(", валидатор {}", key.as_ref().unwrap().address()) } else { ", без выпуска блоков".into() });
+    if let Some(listen) = a.get("listen") {
+        // режим сети: эта нода — валидатор, она голосует вместе с остальными
+        let key = key.filter(|_| is_validator).ok_or("сеть из нод: нужен --key валидатора из генезиса")?;
+        let peers: Vec<String> = a.get("peers").unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        let shared = Arc::new(Mutex::new(chain));
+        let rpc_addr = a.get("rpc").unwrap_or("127.0.0.1:8645").to_string();
+        let c = shared.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = rpc::serve(c, &rpc_addr) { eprintln!("abium: RPC: {e}"); }
+        });
+        eprintln!("abium: нода {listen}, соседей: {}", peers.len());
+        return net::run(shared, key, listen, peers);
+    }
     let (block_ms, empty_ms) = (chain.genesis.block_time_ms, chain.genesis.empty_block_ms);
     let shared = Arc::new(Mutex::new(chain));
     if let (Some(key), true) = (key, is_validator) {

@@ -20,6 +20,8 @@ pub enum PoolError { Duplicate, Full, SenderFull, NonceTooLow, NonceGap }
 impl Mempool {
     pub fn len(&self) -> usize { self.by_id.len() }
     pub fn is_empty(&self) -> bool { self.by_id.is_empty() }
+    /// Все транзакции в очереди (для рассылки соседям).
+    pub fn txs(&self) -> impl Iterator<Item = &SignedTx> { self.by_id.values() }
     pub fn get(&self, id: &Hash) -> Option<&SignedTx> { self.by_id.get(id) }
     pub fn pending_nonce(&self, a: &Address, state: &State) -> u64 {
         let base = state.get(a).nonce;
