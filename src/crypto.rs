@@ -133,3 +133,47 @@ mod tests {
     #[test]
     fn domains_differ() { assert_ne!(hash("tx", b"x"), hash("block", b"x")); }
 }
+
+// ---------- Постквантовая часть: ML-DSA-65 (FIPS 204) ----------
+// Гибрид: транзакция подписана и Ed25519, и ML-DSA-65. Подделка требует взлома ОБОИХ алгоритмов.
+// Ключ ML-DSA выводится из того же секрета кошелька через BLAKE3 с отдельным доменом, поэтому фраза восстановления
+// открывает оба ключа. Полная проверка на этапе 2: ML-DSA проверяется детерминированно (ctx = домен).
+pub mod pq {
+    use ml_dsa::{MlDsa65, SigningKey as MlSk, VerifyingKey as MlVk};
+    pub const PQ_CTX: &[u8] = b"abium/v1/tx-sign-pq";
+
+    pub fn seed_from_secret(secret: &[u8; 32]) -> [u8; 32] {
+        super::hash("pq-seed", secret)
+    }
+    pub fn keypair_from_secret(secret: &[u8; 32]) -> MlSk<MlDsa65> {
+        MlSk::<MlDsa65>::from_seed(&seed_from_secret(secret).into())
+    }
+    pub fn sign(sk: &MlSk<MlDsa65>, msg: &[u8]) -> Vec<u8> {
+        sk.expanded_key().sign_deterministic(msg, PQ_CTX).expect("контекст короче 255 байт").encode().to_vec()
+    }
+    pub fn verify(vk: &MlVk<MlDsa65>, msg: &[u8], sig_bytes: &[u8]) -> bool {
+        let Ok(enc) = sig_bytes.try_into() else { return false };
+        let Some(sig) = ml_dsa::Signature::<MlDsa65>::decode(&enc) else { return false };
+        vk.verify_with_context(msg, PQ_CTX, &sig)
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::pq;
+    #[test]
+    fn hybrid_pq_roundtrip() {
+        let secret = [7u8; 32];
+        let sk = pq::keypair_from_secret(&secret);
+        use ml_dsa::signature::Keypair as _;
+        let vk = sk.verifying_key();
+        let sig = pq::sign(&sk, b"abium-tx");
+        assert_eq!(sig.len(), 3309, "ML-DSA-65: подпись 3309 байт");
+        assert!(pq::verify(&vk, b"abium-tx", &sig));
+        assert!(!pq::verify(&vk, b"abium-txx", &sig));
+        let mut bad = sig.clone();
+        bad[100] ^= 1;
+        assert!(!pq::verify(&vk, b"abium-tx", &bad));
+        assert_eq!(pq::sign(&pq::keypair_from_secret(&secret), b"x"), pq::sign(&sk, b"x"), "детерминированно из фразы");
+    }
+}
