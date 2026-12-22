@@ -6,6 +6,8 @@ Mainnet has **one validator**, run by the Abium team. Blocks are signed by it an
 
 `src/`, including its Russian comments, is exactly what is deployed. `networks/mainnet.json` is the genesis: 21,000,000 ABM allocated to one address of the team, no later issue.
 
+Version 0.1.1 adds NFTs, described in the [protocol](https://github.com/AbiumFund/abium-chain/blob/master/docs/protocol.md#nfts). Older versions stop at the first NFT transaction.
+
 ```sh
 cargo test --release
 cargo build --release

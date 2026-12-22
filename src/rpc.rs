@@ -4,6 +4,7 @@
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash};
+use crate::nft::{Item, NftOp};
 use crate::types::{fmt_abm, Block, SignedTx};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,11 +38,29 @@ fn addr_param(v: &Value) -> Result<Address, RpcErr> {
 }
 fn num_param(v: Option<&Value>, def: u64, max: u64) -> u64 { v.and_then(|x| x.as_u64()).unwrap_or(def).min(max) }
 
+fn nft_json(id: &Hash, i: &Item) -> Value {
+    json!({ "id": to_hex(id), "name": i.name, "content": to_hex(&i.content), "creator": i.creator.to_string(), "owner": i.owner.to_string(),
+        "price": i.price.to_string(), "priceAbm": fmt_abm(i.price), "forSale": i.price > 0 })
+}
+/// Подходящие NFT по порядку id: не больше `limit` после пропуска `offset`, и сколько их всего.
+fn nft_list(c: &Chain, p: &[Value], by: impl Fn(&Item) -> bool) -> Value {
+    let (limit, offset) = (num_param(p.get(1), 50, 200) as usize, num_param(p.get(2), 0, 10_000_000) as usize);
+    let all: Vec<_> = c.state.nfts().iter().filter(|(_, i)| by(i)).collect();
+    json!({ "total": all.len(), "items": all.iter().skip(offset).take(limit).map(|(id, i)| nft_json(id, i)).collect::<Vec<_>>() })
+}
+fn op_json(t: &SignedTx, c: &Chain) -> Value {
+    let Some(op) = &t.tx.nft else { return Value::Null };
+    let id = op.id(&t.tx.sender());
+    let name = match op { NftOp::Mint { name, .. } => Some(name.clone()), _ => c.state.nfts().get(&id).map(|i| i.name.clone()) };
+    let price = match op { NftOp::Mint { price, .. } | NftOp::List { price, .. } => *price, NftOp::Buy { .. } => t.tx.amount, NftOp::Give { .. } => 0 };
+    json!({ "action": op.kind(), "id": to_hex(&id), "name": name, "priceAbm": fmt_abm(price) })
+}
+
 pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
     json!({
         "id": to_hex(&t.id()), "from": t.tx.sender().to_string(), "to": t.tx.to.to_string(),
         "amount": t.tx.amount.to_string(), "amountAbm": fmt_abm(t.tx.amount), "fee": t.tx.fee.to_string(), "feeAbm": fmt_abm(t.tx.fee),
-        "nonce": t.tx.nonce, "memo": String::from_utf8_lossy(&t.tx.memo), "timestamp": t.tx.timestamp_ms,
+        "nonce": t.tx.nonce, "memo": String::from_utf8_lossy(&t.tx.memo), "timestamp": t.tx.timestamp_ms, "nft": op_json(t, c),
         "status": if loc.is_some() { "confirmed" } else { "pending" },
         "block": loc.map(|l| l.height), "index": loc.map(|l| l.index),
         "blockTime": loc.and_then(|l| c.meta(l.height)).map(|m| m.timestamp_ms),
@@ -87,7 +106,7 @@ fn status(c: &Chain) -> Value {
         "chainId": c.genesis.chain_id, "name": c.genesis.name, "symbol": c.genesis.symbol,
         "height": h, "headHash": to_hex(&head.hash), "headTimestamp": head.timestamp_ms,
         "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
-        "accounts": c.state.accounts(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
+        "accounts": c.state.accounts(), "nfts": c.state.nfts().len(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
         "minFee": c.suggested_fee().to_string(), "minFeeAbm": fmt_abm(c.suggested_fee()),
         // комиссия зависит от загрузки: сейчас / минимум сети / во сколько раз выше минимума / загрузка за минуту в % от цели
         "nextFeeAbm": fmt_abm(c.next_fee()), "floorFeeAbm": fmt_abm(c.min_fee), "feeRatio": c.next_fee() as f64 / c.min_fee.max(1) as f64,
@@ -189,6 +208,18 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
                 let day = from + i as u64;
                 json!({ "day": civil(day), "txs": txs, "blocks": blocks })
             }).collect::<Vec<_>>()))
+        }
+        "abm_getNft" => {
+            let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
+            Ok(c.state.nfts().get(&id).map_or(Value::Null, |i| nft_json(&id, i)))
+        }
+        "abm_nftsByOwner" | "abm_nftsByCreator" => {
+            let a = addr_param(p.first().ok_or_else(|| invalid("ожидается адрес"))?)?;
+            Ok(if method == "abm_nftsByOwner" { nft_list(&c, p, |i| i.owner == a) } else { nft_list(&c, p, |i| i.creator == a) })
+        }
+        "abm_nftHistory" => {
+            let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
+            Ok(json!(c.nft_txs(&id, num_param(p.get(1), 20, 100) as usize).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
         }
         "abm_validateAddress" => Ok(json!(p.first().and_then(|v| v.as_str()).map(|s| Address::parse(s).is_ok()).unwrap_or(false))),
         "abm_sendTx" => {

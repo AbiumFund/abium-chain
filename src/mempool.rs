@@ -99,7 +99,7 @@ mod tests {
         let mut s = State::default();
         s.credit(a.address(), 100 * UNIT).unwrap();
         s.credit(b.address(), 100 * UNIT).unwrap();
-        let mk = |k: &Keypair, nonce, fee| Transaction { chain_id: 1, nonce, from: k.public(), to, amount: 1, fee, memo: vec![], timestamp_ms: 0 }.sign(k);
+        let mk = |k: &Keypair, nonce, fee| Transaction { chain_id: 1, nonce, from: k.public(), to, amount: 1, fee, memo: vec![], timestamp_ms: 0, nft: None }.sign(k);
         let mut p = Mempool::default();
         assert_eq!(p.add(mk(&a, 1, 5), &s), Err(PoolError::NonceGap));
         p.add(mk(&a, 0, 5), &s).unwrap();

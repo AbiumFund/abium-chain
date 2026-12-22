@@ -13,6 +13,7 @@ pub mod crypto;
 mod fee;
 pub mod keystore;
 pub mod mempool;
+pub mod nft;
 pub mod rpc;
 pub mod state;
 pub mod store;
@@ -143,7 +144,7 @@ fn cmd_transfer(a: &Args) -> Result<(), String> {
     let fee = parse_abm(a.get("fee").unwrap_or(info["min_fee"].as_str().unwrap_or("0.0001"))).ok_or("неверная комиссия")?;
     let acc = rpc_call(url, "abm_getAccount", json!([key.address().to_string()]))?;
     let tx = Transaction { chain_id: info["chain_id"].as_u64().ok_or("нет chain_id")? as u32, nonce: acc["pendingNonce"].as_u64().unwrap_or(0),
-        from: key.public(), to, amount, fee, memo: a.get("memo").unwrap_or("").as_bytes().to_vec(), timestamp_ms: rpc::now_ms() }.sign(&key);
+        from: key.public(), to, amount, fee, memo: a.get("memo").unwrap_or("").as_bytes().to_vec(), timestamp_ms: rpc::now_ms(), nft: None }.sign(&key);
     let id = rpc_call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
     println!("Отправлено: {} ABM → {to}\nКомиссия: {} ABM\nТранзакция: {}", fmt_abm(amount), fmt_abm(fee), id.as_str().unwrap_or(""));
     Ok(())
@@ -171,7 +172,7 @@ fn cmd_bench(a: &Args) -> Result<(), String> {
     let t = Instant::now();
     let txs: Vec<_> = (0..n).map(|i| {
         let k = &keys[i % senders];
-        Transaction { chain_id: 7177, nonce: (i / senders) as u64, from: k.public(), to, amount: 1, fee: fee::CEILING, memo: vec![], timestamp_ms: 0 }.sign(k)
+        Transaction { chain_id: 7177, nonce: (i / senders) as u64, from: k.public(), to, amount: 1, fee: fee::CEILING, memo: vec![], timestamp_ms: 0, nft: None }.sign(k)
     }).collect();
     let sign_s = t.elapsed().as_secs_f64();
     let t = Instant::now();

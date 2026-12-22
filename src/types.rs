@@ -2,12 +2,15 @@
 
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
+use crate::nft::NftOp;
 
 /// 1 ABM = 10^18 минимальных единиц.
 pub const DECIMALS: u32 = 18;
 pub const UNIT: u128 = 10u128.pow(DECIMALS);
 pub const MEMO_MAX: usize = 256;
 pub const TX_VERSION: u8 = 1;
+/// Транзакции с действием над NFT: те же поля, без комментария, действие в конце.
+pub const TX_VERSION_NFT: u8 = 2;
 pub const BLOCK_VERSION: u8 = 1;
 
 /// Перевод ABM. Подписывается отправителем; адрес отправителя выводится из его открытого ключа.
@@ -21,13 +24,15 @@ pub struct Transaction {
     pub fee: u128,
     pub memo: Vec<u8>,
     pub timestamp_ms: u64,
+    pub nft: Option<NftOp>,
 }
 
 impl Transaction {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(TX_VERSION).u32(self.chain_id).u64(self.nonce).fixed(&self.from.0).fixed(&self.to.0)
+        w.u8(if self.nft.is_some() { TX_VERSION_NFT } else { TX_VERSION }).u32(self.chain_id).u64(self.nonce).fixed(&self.from.0).fixed(&self.to.0)
             .u128(self.amount).u128(self.fee).bytes(&self.memo).u64(self.timestamp_ms);
+        if let Some(op) = &self.nft { op.write(&mut w); }
         w.finish()
     }
     pub fn sender(&self) -> Address { self.from.address() }
@@ -53,10 +58,13 @@ impl SignedTx {
         Ok(tx)
     }
     pub fn read(r: &mut Reader) -> Result<Self, DecodeError> {
-        if r.u8()? != TX_VERSION { return Err(DecodeError("неизвестная версия транзакции")); }
+        let version = r.u8()?;
+        if version != TX_VERSION && version != TX_VERSION_NFT { return Err(DecodeError("неизвестная версия транзакции")); }
+        let nft = version == TX_VERSION_NFT;
         let tx = Transaction {
             chain_id: r.u32()?, nonce: r.u64()?, from: PublicKey(r.fixed()?), to: Address(r.fixed()?),
-            amount: r.u128()?, fee: r.u128()?, memo: r.bytes(MEMO_MAX)?.to_vec(), timestamp_ms: r.u64()?,
+            amount: r.u128()?, fee: r.u128()?, memo: r.bytes(if nft { 0 } else { MEMO_MAX })?.to_vec(), timestamp_ms: r.u64()?,
+            nft: if nft { Some(NftOp::read(r)?) } else { None },
         };
         Ok(SignedTx { tx, sig: r.fixed()? })
     }
@@ -155,7 +163,7 @@ pub fn parse_abm(s: &str) -> Option<u128> {
 mod tests {
     use super::*;
     fn tx(k: &Keypair) -> SignedTx {
-        Transaction { chain_id: 7177, nonce: 0, from: k.public(), to: Keypair::generate().address(), amount: 5 * UNIT, fee: 1000, memo: b"hi".to_vec(), timestamp_ms: 1 }.sign(k)
+        Transaction { chain_id: 7177, nonce: 0, from: k.public(), to: Keypair::generate().address(), amount: 5 * UNIT, fee: 1000, memo: b"hi".to_vec(), timestamp_ms: 1, nft: None }.sign(k)
     }
     #[test]
     fn tx_roundtrip_and_signature() {
