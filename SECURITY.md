@@ -23,7 +23,19 @@ Out of scope: volumetric denial of service, spam, social engineering, attacks on
 
 ## Rewards
 
-Reward amounts are not set yet. They will be published in this file before any paid programme starts. Until then we offer credit only, and we say so in advance to avoid disappointment.
+| Severity | Reward |
+|---|---|
+| Critical | $1,000 |
+| High | $500 |
+| Medium | $300 |
+| Low | $100 |
+
+Rewards are paid in ABM to your `abm1…` address, converted at the price shown on [abiumhub.ru/buy](https://abiumhub.ru/buy) on the day of payment. That price is set by Abium: ABM is not traded on an exchange yet, and its price may change.
+
+- The first report of a problem that we can reproduce is rewarded. One problem, one reward.
+- We decide the severity by the table above and explain the decision.
+- We pay after the problem is confirmed and fixed.
+- Problems we already know about, including the known limitations, are not rewarded.
 
 ## Safe harbour
 
