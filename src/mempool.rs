@@ -56,6 +56,11 @@ impl Mempool {
         std::mem::take(&mut self.fresh).iter().filter_map(|id| self.by_id.get(id).cloned()).collect()
     }
 
+    /// Up to `limit` waiting transactions, those of one sender in nonce order.
+    pub fn waiting(&self, limit: usize) -> Vec<SignedTx> {
+        self.by_sender.values().flat_map(|q| q.values()).take(limit).map(|id| self.by_id[id].clone()).collect()
+    }
+
     /// Adds a transaction. The same nonce can be replaced only by a higher fee, and the sender must be able to pay
     /// for everything already queued: otherwise unpayable transactions could occupy the queue for free.
     pub fn add(&mut self, tx: SignedTx, state: &State) -> Result<Hash, PoolError> {
@@ -213,6 +218,8 @@ mod tests {
         assert_eq!(order, vec![(b.address(), 0), (a.address(), 0), (a.address(), 1)]);
         p.add(mk(&b, 0, 1, 99), &s).unwrap(); // replaced by a higher fee
         assert_eq!((p.len(), p.take_fresh().len(), p.take_fresh().len()), (3, 3, 0));
+        // relayed once, but still there for whoever has to relay them again
+        assert_eq!((p.waiting(10).len(), p.waiting(2).len()), (3, 2));
     }
 
     #[test]

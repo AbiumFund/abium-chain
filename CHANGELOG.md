@@ -1,5 +1,9 @@
 # Changes
 
+## 0.6.1
+
+- A node that follows the network sends a transfer again until it is in a block. Before, a transfer could get stuck in the queue of that node if the validator restarted at the same moment.
+
 ## 0.6.0
 
 - **Vesting.** Owners can lock their own coins with a start, a cliff and an end. Nobody can shorten or cancel a lock: not the owner, not the validators. New command: `abium lock`. New RPC method: `abm_locks`; `abm_getAccount` returns the available and the locked amount.

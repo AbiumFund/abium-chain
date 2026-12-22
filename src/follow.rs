@@ -9,7 +9,7 @@ use crate::rpc::{self, Shared};
 use crate::types::Block;
 use serde_json::json;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Matches the limit of `abm_getRawBlocks`.
 const BATCH: u64 = 100;
@@ -17,12 +17,18 @@ const BATCH: u64 = 100;
 /// full nodes that are a little off.
 const MAX_AHEAD_MS: u64 = 5 * 60 * 1000;
 
+/// The endpoint keeps its queue in memory only and forgets it when it restarts. So everything that has not reached a
+/// block is sent again from time to time, and right after a lost connection.
+const RESEND: Duration = Duration::from_secs(30);
+const RESEND_MAX: usize = 200;
+
 pub fn run(chain: Shared, urls: Vec<String>) {
     let mut i = 0;
     let mut checked = false;
+    let mut resend = Instant::now() + RESEND;
     loop {
         let url = &urls[i % urls.len()];
-        match step(&chain, url, &mut checked) {
+        match step(&chain, url, &mut checked, &mut resend) {
             Ok(0) => sleep(Duration::from_secs(1)),
             Ok(n) => {
                 let h = rpc::read(&chain).height();
@@ -34,6 +40,7 @@ pub fn run(chain: Shared, urls: Vec<String>) {
                 eprintln!("abium: {url}: {e}");
                 i += 1;
                 checked = false;
+                resend = Instant::now();
                 sleep(Duration::from_secs(3));
             }
         }
@@ -41,10 +48,13 @@ pub fn run(chain: Shared, urls: Vec<String>) {
 }
 
 /// One exchange with the endpoint. Returns how many new blocks were verified and saved.
-fn step(chain: &Shared, url: &str, checked: &mut bool) -> Result<usize, String> {
-    let (ours, from, fresh) = {
+fn step(chain: &Shared, url: &str, checked: &mut bool, resend: &mut Instant) -> Result<usize, String> {
+    let again = Instant::now() >= *resend;
+    let (ours, from, relay) = {
         let mut c = rpc::write(chain);
-        (to_hex(&c.meta(0).expect("genesis").hash), c.height() + 1, c.mempool.take_fresh())
+        let mut relay = if again { c.mempool.waiting(RESEND_MAX) } else { vec![] };
+        relay.extend(c.mempool.take_fresh());
+        (to_hex(&c.meta(0).expect("genesis").hash), c.height() + 1, relay)
     };
     if !*checked {
         let theirs = client::call(url, "abm_status", json!([]))?;
@@ -53,10 +63,17 @@ fn step(chain: &Shared, url: &str, checked: &mut bool) -> Result<usize, String> 
         }
         *checked = true;
     }
-    for t in fresh {
+    for t in relay {
         if let Err(e) = client::call(url, "abm_sendTx", json!([to_hex(&t.encode())])) {
-            eprintln!("abium: transaction not relayed: {e}");
+            // refused, or is nobody there? In the second case everything is sent again later
+            client::call(url, "abm_height", json!([]))?;
+            if !again {
+                eprintln!("abium: transaction not relayed: {e}");
+            }
         }
+    }
+    if again {
+        *resend = Instant::now() + RESEND;
     }
     let list = client::call(url, "abm_getRawBlocks", json!([from, BATCH]))?;
     let list = list.as_array().ok_or("unexpected response")?;

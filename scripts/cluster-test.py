@@ -161,9 +161,14 @@ def main():
     wait("the network recovers", 30, lambda: min(map(height, VALIDATORS)) >= h + 2)
 
     crash(*VALIDATORS)
+    cli("transfer", *owner, "--to", address[1], "--amount", "2")
+    time.sleep(4)
     for i in VALIDATORS:
         start(i)
     wait("the network recovers after all validators crash at once", 30, lambda: min(map(height, VALIDATORS + [FOLLOWER])) >= h + 5)
+
+    received = lambda i: float(rpc(i, "abm_getAccount", address[1])["balanceAbm"]) >= 4.5
+    wait("a transfer sent while no validator was running arrives", 15, lambda: all(map(received, VALIDATORS + [FOLLOWER])))
 
     if time.time() * 1000 < end - 2000 and any(account(i)["lockedAbm"] != "999000" for i in VALIDATORS + [FOLLOWER]):
         raise SystemExit("FAILED: the crash has opened a lock")
