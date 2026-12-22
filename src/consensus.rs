@@ -721,6 +721,7 @@ mod tests {
             fee: parse_abm("0.0001").unwrap(),
             memo: vec![],
             timestamp_ms: 0,
+            nft: None,
         }
         .sign(from)
     }

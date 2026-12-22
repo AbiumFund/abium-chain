@@ -1,6 +1,6 @@
 # Protocol
 
-This document describes the formats of version 1. The code is the reference if the two disagree, and such a disagreement is a bug worth reporting.
+This document describes the formats of version 1 and the NFT transactions, version 2. The code is the reference if the two disagree, and such a disagreement is a bug worth reporting.
 
 ## Encoding
 
@@ -30,6 +30,23 @@ The signature is Ed25519 over `H("tx-sign", fields)`, verified strictly (no weak
 
 A transfer is valid if the chain id matches, the nonce equals the sender's nonce, the fee is at least the current minimum, the sender differs from the recipient and the balance covers amount and fee. The fee goes to the validator that built the block.
 
+## NFTs
+
+An NFT transaction has version = 2 and the fields of a transfer with an empty memo. The action follows the time and is covered by the signature:
+
+| Action | Bytes after the time | Recipient and amount |
+|---|---|---|
+| issue | 1, content (32), name (`bytes`, at most 64, UTF-8), price (16) | own address, 0 |
+| set the price | 2, id (32), price (16) | own address, 0 |
+| buy | 3, id (32) | the owner, exactly the price |
+| give | 4, id (32) | the new owner, 0 |
+
+The id of an item is `H("nft-id", creator ‖ content)`, where the content is the plain BLAKE3 hash of the picture file. One creator can therefore issue one picture only once, but anyone can issue the same picture under their own address: check the creator. The picture itself is not on the chain.
+
+A price of 0 means not for sale. A purchase or a gift sets the price to 0. The buyer signs the owner and the price, so if either has changed meanwhile, the purchase is invalid and nothing is taken, not even the fee. Fees are the same as for transfers. The chain knows no royalties.
+
+Nodes older than 0.3.0 (mainnet: 0.1.1) cannot read version 2 and stop at the first block that contains one.
+
 ## Blocks
 
 Header: version = 1 (1), chain id (4), height (8), previous block hash (32), time in ms (8), proposer's public key (32), transfer root (32), state root (32), number of transfers (4). The block hash is `H("block", header)`; the proposer signs `H("block-sign", header)`.
@@ -38,7 +55,7 @@ An encoded block is header, signature, varint count and `bytes` of each transfer
 
 Block 0 is unsigned and commits to the whole genesis file, so two networks never share a history.
 
-**Merkle roots.** Leaves are `H("merkle-leaf", x)`, inner nodes `H("merkle-node", left ‖ right)`, an odd node moves up unchanged, an empty list is `H("merkle-empty", "")`. The state root covers all non-empty accounts sorted by address, each as `H("account", address ‖ balance ‖ nonce)`.
+**Merkle roots.** Leaves are `H("merkle-leaf", x)`, inner nodes `H("merkle-node", left ‖ right)`, an odd node moves up unchanged, an empty list is `H("merkle-empty", "")`. The state root covers all non-empty accounts sorted by address, each as `H("account", address ‖ balance ‖ nonce)`. Once the first NFT exists, the state root is `H("state", accounts root ‖ NFT root)`, where the NFT root covers all items sorted by id, each as `H("nft", id ‖ creator ‖ owner ‖ content ‖ name ‖ price)`.
 
 **Limits.** At most 10,000 transfers per block. Time must increase, and a validator does not vote for a block more than 10 seconds ahead of its clock.
 
@@ -69,4 +86,4 @@ TCP frames with a 4-byte length. Both sides send `ABIUM/1\n`, the genesis hash, 
 
 ## RPC
 
-JSON-RPC 2.0 over HTTP POST. The methods for wallets and applications are described in the [developer guide](https://abiumhub.ru/developers). Full nodes also use `abm_getRawBlocks [from, count]`, which returns encoded blocks in hex.
+JSON-RPC 2.0 over HTTP POST. The methods for wallets and applications are described in the [developer guide](https://abiumhub.ru/developers). NFTs are read with `abm_getNft [id]`, `abm_nftsByOwner [address, limit, offset]`, `abm_nftsByCreator [address, limit, offset]` and `abm_nftHistory [id, limit]`. Full nodes also use `abm_getRawBlocks [from, count]`, which returns encoded blocks in hex.

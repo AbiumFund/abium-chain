@@ -17,7 +17,7 @@ We would rather state this plainly than have you find out.
 
 - Mainnet is **not decentralized yet**. You trust one validator to stay online and not to censor transfers.
 - The code has had an [internal review](docs/security-review.md). It has had **no independent audit**.
-- There are no smart contracts. The chain transfers ABM and nothing else.
+- There are no smart contracts. The chain transfers ABM and records who owns which NFT, and nothing else.
 - Nothing here is an offer or a promise of income.
 
 What comes next: independent validators on the testnet, an [independent audit](docs/audit-scope.md), then several validators on mainnet.
@@ -49,6 +49,7 @@ Test coins are free: [abiumhub.ru/testnet](https://abiumhub.ru/testnet).
 | Addresses | `abm1…`: 20 bytes of the BLAKE3 hash of an Ed25519 public key, own base32 alphabet, checksum against typos |
 | Signatures | Ed25519 with strict verification |
 | Transfers | own canonical binary format, replay protection through nonce and chain id, memo up to 256 bytes |
+| NFTs | issue, price, purchase and gift are built into the chain; a purchase swaps ABM and the item in one transaction |
 | Fees | start at 0.0001 ABM and follow network load, at most 12.5 % per second |
 | Consensus | Byzantine fault tolerant voting, similar to Tendermint; a block is final with more than 2/3 of the validators |
 | Blocks | every second when there are transfers, a heartbeat block otherwise |

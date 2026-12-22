@@ -100,7 +100,8 @@ impl Mempool {
         out
     }
 
-    /// After a block: drop included transactions and everything the sender can no longer pay for.
+    /// After a block: drop included transactions, everything the sender can no longer pay for, and NFT actions that
+    /// have become impossible, for example when someone else has bought the item first.
     pub fn prune(&mut self, state: &State) {
         let by_id = &mut self.by_id;
         self.by_sender.retain(|addr, q| {
@@ -108,7 +109,7 @@ impl Mempool {
             let mut spent = 0u128;
             let mut broke = false;
             q.retain(|n, id| {
-                let keep = *n >= acc.nonce && !broke && {
+                let keep = *n >= acc.nonce && !broke && (*n != acc.nonce || state.nfts().check(&by_id[id].tx).is_ok()) && {
                     spent = spent.saturating_add(cost(&by_id[id]));
                     spent <= acc.balance
                 };
@@ -130,7 +131,7 @@ mod tests {
     use crate::types::{Transaction, UNIT};
 
     fn mk(k: &Keypair, nonce: u64, amount: u128, fee: u128) -> SignedTx {
-        Transaction { chain_id: 1, nonce, from: k.public(), to: Address([9; 20]), amount, fee, memo: vec![], timestamp_ms: 0 }.sign(k)
+        Transaction { chain_id: 1, nonce, from: k.public(), to: Address([9; 20]), amount, fee, memo: vec![], timestamp_ms: 0, nft: None }.sign(k)
     }
 
     #[test]

@@ -75,6 +75,7 @@ pub struct Chain {
     by_hash: HashMap<Hash, u64>,
     txs: HashMap<Hash, TxLoc>,
     by_address: HashMap<Address, Vec<TxLoc>>,
+    by_nft: HashMap<Hash, Vec<TxLoc>>,
     total_txs: u64,
 }
 
@@ -127,7 +128,7 @@ impl Chain {
         let state = genesis.initial_state().map_err(ChainError::Invalid)?;
         let store = BlockFile::open(&dir.join("blocks.dat"))?;
         let mut chain = Chain { genesis, min_fee, next_fee: min_fee, validators, state, mempool: Mempool::default(), store, metas: vec![], by_hash: HashMap::new(),
-            txs: HashMap::new(), by_address: HashMap::new(), total_txs: 0 };
+            txs: HashMap::new(), by_address: HashMap::new(), by_nft: HashMap::new(), total_txs: 0 };
         let g = chain.genesis.block(&chain.state);
         if chain.store.count() == 0 {
             chain.store.append(&g.encode())?;
@@ -191,6 +192,11 @@ impl Chain {
             if last.as_ref().map(|b| b.header.height) != Some(loc.height) { last = self.block(loc.height); }
             last.as_ref().and_then(|b| b.txs.get(loc.index as usize)).map(|t| (t.clone(), *loc))
         }).collect()
+    }
+    /// Everything that happened to an NFT, newest first.
+    pub fn nft_txs(&self, id: &Hash, limit: usize) -> Vec<(SignedTx, TxLoc)> {
+        let Some(list) = self.by_nft.get(id) else { return vec![] };
+        list.iter().rev().take(limit).filter_map(|l| self.block(l.height).and_then(|b| b.txs.get(l.index as usize).cloned()).map(|t| (t, *l))).collect()
     }
     pub fn address_tx_count(&self, a: &Address) -> usize { self.by_address.get(a).map_or(0, |l| l.len()) }
 
@@ -298,6 +304,7 @@ impl Chain {
             let (from, to) = (t.tx.sender(), t.tx.to);
             self.by_address.entry(from).or_default().push(loc);
             if to != from { self.by_address.entry(to).or_default().push(loc); }
+            if let Some(op) = &t.tx.nft { self.by_nft.entry(op.id(&from)).or_default().push(loc); }
         }
         self.total_txs += b.txs.len() as u64;
         self.by_hash.insert(b.hash(), h);
@@ -334,7 +341,7 @@ mod tests {
             let mut c = Chain::open(&dir, g.clone()).unwrap();
             assert_eq!(c.height(), 0);
             for n in 0..3 {
-                let t = Transaction { chain_id: 7177, nonce: n, from: alice.public(), to: bob.address(), amount: 10 * UNIT, fee, memo: vec![], timestamp_ms: 0 }.sign(&alice);
+                let t = Transaction { chain_id: 7177, nonce: n, from: alice.public(), to: bob.address(), amount: 10 * UNIT, fee, memo: vec![], timestamp_ms: 0, nft: None }.sign(&alice);
                 c.submit(t).unwrap();
             }
             let b = c.produce(&v, g.timestamp_ms + 1000).unwrap().unwrap();
@@ -359,6 +366,44 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Two buyers in one block: the item goes to one of them, the other pays nothing and does not block the queue.
+    #[test]
+    fn one_item_two_buyers() {
+        use crate::nft::{item_id, NftOp};
+        let (v, seller, x, y) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let dir = tmp("nft");
+        let mut g = genesis_for(&v, &seller.address());
+        for k in [&x, &y] { g.alloc.push(Alloc { address: k.address().to_string(), balance: "100".into() }); }
+        let fee = parse_abm("0.0001").unwrap();
+        let id = item_id(&seller.address(), &[7; 32]);
+        let tx = |k: &Keypair, nonce, to: Address, amount, fee, nft| Transaction { chain_id: 7177, nonce, from: k.public(), to, amount, fee, memo: vec![], timestamp_ms: 0, nft }.sign(k);
+        let root;
+        {
+            let mut c = Chain::open(&dir, g.clone()).unwrap();
+            c.submit(tx(&seller, 0, seller.address(), 0, fee, Some(NftOp::Mint { content: [7; 32], name: "Hippo".into(), price: 10 * UNIT }))).unwrap();
+            // not issued yet: a purchase is refused at once
+            assert!(c.submit(tx(&x, 0, seller.address(), 10 * UNIT, fee, Some(NftOp::Buy { id }))).is_err());
+            c.produce(&v, g.timestamp_ms + 1000).unwrap().unwrap();
+            c.submit(tx(&x, 0, seller.address(), 10 * UNIT, fee * 3, Some(NftOp::Buy { id }))).unwrap();
+            c.submit(tx(&y, 0, seller.address(), 10 * UNIT, fee * 2, Some(NftOp::Buy { id }))).unwrap();
+            let b = c.produce(&v, g.timestamp_ms + 2000).unwrap().unwrap();
+            assert_eq!(b.txs.len(), 1);
+            assert_eq!(c.state.nfts().get(&id).unwrap().owner, x.address());
+            assert_eq!(c.state.get(&x.address()).balance, 90 * UNIT - fee * 3);
+            assert_eq!(c.state.get(&y.address()).balance, 100 * UNIT);
+            assert!(c.mempool.is_empty());
+            // y can go on with ordinary transfers
+            c.submit(tx(&y, 0, seller.address(), UNIT, fee, None)).unwrap();
+            assert_eq!(c.produce(&v, g.timestamp_ms + 3000).unwrap().unwrap().txs.len(), 1);
+            assert_eq!(c.nft_txs(&id, 10).iter().map(|(t, _)| t.tx.nft.as_ref().unwrap().kind()).collect::<Vec<_>>(), ["buy", "mint"]);
+            root = c.state.root();
+        }
+        let c = Chain::open(&dir, g).unwrap();
+        assert_eq!(c.state.root(), root);
+        assert_eq!(c.state.nfts().get(&id).unwrap().owner, x.address());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Load raises the fee, a cheap transfer waits in the queue and passes once the load drops; a restart gives the same result.
     #[test]
     fn fee_follows_load_and_replays() {
@@ -368,7 +413,7 @@ mod tests {
         let mut g = genesis_for(&v, &alice.address());
         g.alloc.extend(many.iter().map(|k| Alloc { address: k.address().to_string(), balance: "1000".into() }));
         let floor = parse_abm("0.0001").unwrap();
-        let tx = |k: &Keypair, nonce, fee| Transaction { chain_id: 7177, nonce, from: k.public(), to: bob.address(), amount: UNIT, fee, memo: vec![], timestamp_ms: 0 }.sign(k);
+        let tx = |k: &Keypair, nonce, fee| Transaction { chain_id: 7177, nonce, from: k.public(), to: bob.address(), amount: UNIT, fee, memo: vec![], timestamp_ms: 0, nft: None }.sign(k);
         let mut c = Chain::open(&dir, g.clone()).unwrap();
         let mut ts = g.timestamp_ms;
         assert_eq!((c.next_fee(), c.suggested_fee()), (floor, floor));
@@ -411,7 +456,7 @@ mod tests {
         {
             let mut c = Chain::open(&dir, g.clone()).unwrap();
             for n in 0..4u64 {
-                for k in &many { c.submit(Transaction { chain_id: 7177, nonce: n, from: k.public(), to: v.address(), amount: 1, fee: c.suggested_fee(), memo: vec![], timestamp_ms: 0 }.sign(k)).unwrap(); }
+                for k in &many { c.submit(Transaction { chain_id: 7177, nonce: n, from: k.public(), to: v.address(), amount: 1, fee: c.suggested_fee(), memo: vec![], timestamp_ms: 0, nft: None }.sign(k)).unwrap(); }
                 assert_eq!(c.produce(&v, g.timestamp_ms + 1000 * (n + 1)).unwrap().unwrap().txs.len(), 120);
             }
             fee = c.next_fee(); metas = (0..=4).map(|h| c.meta(h).unwrap().fee).collect::<Vec<_>>();

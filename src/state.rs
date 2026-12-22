@@ -2,6 +2,7 @@
 
 use crate::codec::Writer;
 use crate::crypto::{hash, Address, Hash};
+use crate::nft::Items;
 use crate::types::{fmt_abm, merkle_root, SignedTx};
 use std::collections::HashMap;
 use std::fmt;
@@ -18,6 +19,7 @@ pub enum TxError {
     Insufficient { have: u128, need: u128 },
     Overflow,
     SelfTransfer,
+    Nft(&'static str),
 }
 impl fmt::Display for TxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -29,12 +31,13 @@ impl fmt::Display for TxError {
             TxError::Insufficient { have, need } => write!(f, "not enough funds: {} ABM available, {} ABM needed", fmt_abm(*have), fmt_abm(*need)),
             TxError::Overflow => write!(f, "amount overflow"),
             TxError::SelfTransfer => write!(f, "transfer to the same address"),
+            TxError::Nft(s) => write!(f, "{s}"),
         }
     }
 }
 
 #[derive(Clone, Default)]
-pub struct State { accounts: HashMap<Address, Account> }
+pub struct State { accounts: HashMap<Address, Account>, nfts: Items }
 
 impl State {
     pub fn get(&self, a: &Address) -> Account { self.accounts.get(a).copied().unwrap_or_default() }
@@ -43,6 +46,7 @@ impl State {
         acc.balance = acc.balance.checked_add(v).ok_or(TxError::Overflow)?;
         Ok(())
     }
+    pub fn nfts(&self) -> &Items { &self.nfts }
     pub fn accounts(&self) -> usize { self.accounts.len() }
     pub fn total_supply(&self) -> u128 { self.accounts.values().map(|a| a.balance).sum() }
 
@@ -53,11 +57,12 @@ impl State {
         if t.tx.chain_id != chain_id { return Err(TxError::WrongChain); }
         if t.tx.fee < min_fee { return Err(TxError::FeeTooLow { min: min_fee }); }
         let from = t.tx.sender();
-        if from == t.tx.to { return Err(TxError::SelfTransfer); }
+        if from == t.tx.to && t.tx.nft.is_none() { return Err(TxError::SelfTransfer); }
         let acc = self.get(&from);
         if t.tx.nonce != acc.nonce { return Err(TxError::BadNonce { expected: acc.nonce, got: t.tx.nonce }); }
         let need = t.tx.amount.checked_add(t.tx.fee).ok_or(TxError::Overflow)?;
         if acc.balance < need { return Err(TxError::Insufficient { have: acc.balance, need }); }
+        self.nfts.check(&t.tx)?;
         if verify_sig && !t.verify_signature() { return Err(TxError::BadSignature); }
         Ok(())
     }
@@ -77,6 +82,7 @@ impl State {
         acc.nonce += 1;
         self.credit(t.tx.to, t.tx.amount)?;
         self.credit(proposer, t.tx.fee)?;
+        self.nfts.apply(&t.tx);
         Ok(())
     }
 
@@ -89,7 +95,12 @@ impl State {
             w.fixed(&addr.0).u128(a.balance).u64(a.nonce);
             hash("account", &w.finish())
         }).collect();
-        merkle_root(&leaves)
+        let accounts = merkle_root(&leaves);
+        // without NFTs the root is the same as before they existed
+        if self.nfts.is_empty() { return accounts; }
+        let mut w = Writer::new();
+        w.fixed(&accounts).fixed(&self.nfts.root());
+        hash("state", &w.finish())
     }
 }
 
@@ -104,7 +115,7 @@ mod tests {
         let (a, b, v) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
         let mut s = State::default();
         s.credit(a.address(), 10 * UNIT).unwrap();
-        let mk = |nonce, amount, fee| Transaction { chain_id: 1, nonce, from: a.public(), to: b.address(), amount, fee, memo: vec![], timestamp_ms: 0 }.sign(&a);
+        let mk = |nonce, amount, fee| Transaction { chain_id: 1, nonce, from: a.public(), to: b.address(), amount, fee, memo: vec![], timestamp_ms: 0, nft: None }.sign(&a);
         let root0 = s.root();
         s.apply(&mk(0, 3 * UNIT, 10), 1, 10, v.address()).unwrap();
         assert_eq!(s.get(&a.address()), Account { balance: 7 * UNIT - 10, nonce: 1 });
