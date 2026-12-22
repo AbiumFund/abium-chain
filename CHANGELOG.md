@@ -10,6 +10,7 @@ Nodes of version 0.5 stop at the first lock. Please update.
 ## 0.5.1
 
 - `--follow` and `--rpc` accept `https://` addresses. Certificates are always checked.
+- If a name has several addresses, the node tries all of them.
 
 ## 0.5.0
 

@@ -24,9 +24,8 @@ pub fn call(url: &str, method: &str, params: Value) -> Result<Value, String> {
         None => (rest, "/".into()),
     };
     let target = if host.contains(':') { host.to_string() } else { format!("{host}:{}", if tls { 443 } else { 80 }) };
-    let addr = target.to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
-    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("{host}: {e}"))?;
+    let s = connect(&target).map_err(|e| format!("{host}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(15))).ok();
     s.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let request = format!(
@@ -44,6 +43,18 @@ pub fn call(url: &str, method: &str, params: Value) -> Result<Value, String> {
         Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
         None => Ok(v["result"].clone()),
     }
+}
+
+/// Tries every address of the name: often the first one is IPv6 and does not answer.
+fn connect(target: &str) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
+    for addr in target.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 fn exchange(mut s: impl Read + Write, request: &str) -> std::io::Result<(String, Vec<u8>)> {
@@ -150,6 +161,7 @@ mod tests {
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\": 1}").ok();
             first[0]
         });
+        // the name may stand for ::1 first, where nobody listens
         assert!(call(&format!("https://localhost:{port}/"), "abm_status", json!([])).is_err());
         assert_eq!(t.join().unwrap(), 22, "the first byte is a TLS handshake, not a request in the clear");
     }
