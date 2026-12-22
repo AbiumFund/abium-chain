@@ -65,6 +65,7 @@ A vote costs the usual fee, so the address of the validator needs a little ABM. 
 
 ## Rules that keep the network safe
 
+- Build with the compiler from `rust-toolchain.toml`, never with nightly: the signature library has [a problem](security-review.md#known-limitations) there.
 - **Never run one key in two places**, not even for a moment while moving. Two copies can vote for different blocks.
 - **Move `sign-state.json` and `sign-lock.bin` together with the key.** They record what the key has signed. Starting without them can produce contradicting votes.
 - Never restore the data directory of a validator from an old backup. Download the chain again and keep the latest two files above.

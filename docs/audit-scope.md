@@ -40,7 +40,7 @@ We assume that Ed25519, BLAKE3, Argon2id and ChaCha20-Poly1305 are sound, that c
 
 ## Build and run
 
-Rust 1.89 or newer, nothing else; releases use 1.92. `Cargo.lock` pins every dependency; [build.md](build.md) explains how to get the same binary as we do.
+Rust 1.92.0, fixed in `rust-toolchain.toml`, nothing else. `Cargo.lock` pins every dependency; [build.md](build.md) explains how to get the same binary as we do.
 
 ```sh
 cargo build --release --locked

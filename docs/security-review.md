@@ -32,6 +32,7 @@ Problems in consensus and between validators never affected mainnet, which has a
 
 ## Known limitations
 
+- The signature library, `curve25519-dalek` 4.1.3, has a published problem ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620)): on CPUs with AVX-512 it can reject a valid signature. Only builds with a nightly compiler contain that code. The repository fixes a stable compiler, and our nodes are built with a stable one on CPUs without AVX-512. We will move to the next major version after testing it. **Do not build a validator with nightly.**
 - Validators are added and removed by votes of more than 2/3 of them. As long as one party holds that many votes, it decides alone: today that is the Abium team, on mainnet and on the testnet.
 - There is no penalty for a dishonest validator yet. Its contradicting votes are ignored, not punished.
 - Accounts and indexes are kept in memory, and the state root is computed from all accounts for every block. This suits a small network and will need work as it grows.

@@ -1,9 +1,14 @@
 # cargo deny check: known vulnerabilities, licenses and where dependencies come from
 [advisories]
 yanked = "deny"
+ignore = [
+  # Wrong results of curve25519-dalek 4.x with AVX-512. Version 4.1.3 contains that code only when a nightly compiler
+  # builds it, and rust-toolchain.toml fixes a stable one. To be removed with the move to ed25519-dalek 3.
+  { id = "RUSTSEC-2026-0620", reason = "only builds with a nightly compiler are affected" },
+]
 
 [licenses]
-allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Unlicense", "Zlib", "ISC"]
+allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Unlicense"]
 
 [bans]
 multiple-versions = "allow"
