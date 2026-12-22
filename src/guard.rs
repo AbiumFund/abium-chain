@@ -55,7 +55,9 @@ impl SignGuard {
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         // a missing or unfinished lock file only slows the validator down, the record above is what keeps it safe
-        let lock = fs::read(lock_path(path)).ok().filter(|b| b.len() > 12)
+        let lock = fs::read(lock_path(path))
+            .ok()
+            .filter(|b| b.len() > 12)
             .map(|b| (u64::from_be_bytes(b[..8].try_into().unwrap()), u32::from_be_bytes(b[8..12].try_into().unwrap()), b[12..].to_vec()));
         Ok(SignGuard { path: Some(path.to_path_buf()), last, lock })
     }

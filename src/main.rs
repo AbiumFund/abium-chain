@@ -7,7 +7,10 @@
 //!                  full node:                --follow http://node:8645[,http://other:8645]
 //!                  the only validator:       --key key.json --pass-file pass.txt
 //!                  one of several validators: --key key.json --pass-file pass.txt --listen 0.0.0.0:7001 --peers host:7001,host:7001
+//!                  a future validator:       the same with --follow http://node:8645, it starts signing when the others have voted it in
 //!   abium transfer --key key.json --pass-file pass.txt --to abm1… --amount 1.5 [--fee 0.0001] [--memo text] [--rpc http://127.0.0.1:8645]
+//!   abium vote     --key key.json --pass-file pass.txt --add KEY | --remove KEY [--withdraw] [--rpc http://127.0.0.1:8645]
+//!   abium validators [--rpc http://127.0.0.1:8645]
 //!   abium status   [--rpc http://127.0.0.1:8645]
 //!   abium bench    [--txs 20000]
 
@@ -18,6 +21,9 @@ pub mod consensus;
 pub mod crypto;
 mod fee;
 pub mod follow;
+#[cfg(test)]
+mod fuzz;
+pub mod gov;
 pub mod guard;
 pub mod keystore;
 pub mod mempool;
@@ -34,11 +40,13 @@ use crypto::{Address, Keypair};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use types::{fmt_abm, parse_abm, Transaction};
 
-struct Args { flags: HashMap<String, Vec<String>> }
+struct Args {
+    flags: HashMap<String, Vec<String>>,
+}
 impl Args {
     fn parse(v: &[String]) -> Self {
         let mut flags: HashMap<String, Vec<String>> = HashMap::new();
@@ -46,16 +54,24 @@ impl Args {
         while i < v.len() {
             if let Some(k) = v[i].strip_prefix("--") {
                 let val = v.get(i + 1).filter(|x| !x.starts_with("--")).cloned();
-                if val.is_some() { i += 1; }
+                if val.is_some() {
+                    i += 1;
+                }
                 flags.entry(k.to_string()).or_default().push(val.unwrap_or_default());
             }
             i += 1;
         }
         Self { flags }
     }
-    fn get(&self, k: &str) -> Option<&str> { self.flags.get(k).and_then(|v| v.last()).map(|s| s.as_str()) }
-    fn all(&self, k: &str) -> Vec<String> { self.flags.get(k).cloned().unwrap_or_default() }
-    fn need(&self, k: &str) -> Result<&str, String> { self.get(k).ok_or_else(|| format!("--{k} is required")) }
+    fn get(&self, k: &str) -> Option<&str> {
+        self.flags.get(k).and_then(|v| v.last()).map(|s| s.as_str())
+    }
+    fn all(&self, k: &str) -> Vec<String> {
+        self.flags.get(k).cloned().unwrap_or_default()
+    }
+    fn need(&self, k: &str) -> Result<&str, String> {
+        self.get(k).ok_or_else(|| format!("--{k} is required"))
+    }
 }
 
 fn load_key(a: &Args) -> Result<Keypair, String> {
@@ -74,25 +90,43 @@ fn cmd_keygen(a: &Args) -> Result<(), String> {
 
 fn cmd_genesis(a: &Args) -> Result<(), String> {
     let out = a.need("out")?;
-    if Path::new(out).exists() { return Err(format!("{out} already exists")); }
-    let validators: Vec<String> = a.all("validator").iter().map(|p| match codec::from_hex(p) {
-        Some(k) if k.len() == 32 => Ok(p.to_string()), // a public key: other validators never hand over their key file
-        _ => keystore::load(Path::new(p)).map(|f| f.public_key),
-    }).collect::<Result<_, _>>()?;
-    let alloc = a.all("alloc").iter().map(|s| {
-        let (addr, amt) = s.split_once('=').ok_or(format!("expected --alloc address=amount, got {s}"))?;
-        Address::parse(addr).map_err(|e| format!("{addr}: {e}"))?;
-        parse_abm(amt).ok_or(format!("invalid amount {amt}"))?;
-        Ok(Alloc { address: addr.into(), balance: amt.into() })
-    }).collect::<Result<Vec<_>, String>>()?;
+    if Path::new(out).exists() {
+        return Err(format!("{out} already exists"));
+    }
+    let validators: Vec<String> = a
+        .all("validator")
+        .iter()
+        .map(|p| match codec::from_hex(p) {
+            Some(k) if k.len() == 32 => Ok(p.to_string()), // a public key: other validators never hand over their key file
+            _ => keystore::load(Path::new(p)).map(|f| f.public_key),
+        })
+        .collect::<Result<_, _>>()?;
+    let alloc = a
+        .all("alloc")
+        .iter()
+        .map(|s| {
+            let (addr, amt) = s.split_once('=').ok_or(format!("expected --alloc address=amount, got {s}"))?;
+            Address::parse(addr).map_err(|e| format!("{addr}: {e}"))?;
+            parse_abm(amt).ok_or(format!("invalid amount {amt}"))?;
+            Ok(Alloc { address: addr.into(), balance: amt.into() })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let num = |k: &str, d: u64| -> Result<u64, String> {
         a.get(k).map(|s| s.parse::<u64>().map_err(|_| format!("--{k} must be a number"))).transpose().map(|v| v.unwrap_or(d))
     };
     let g = Genesis {
         chain_id: a.get("chain-id").map(|s| s.parse().map_err(|_| "--chain-id must be a number")).transpose()?.unwrap_or(7177),
-        name: a.get("name").unwrap_or("Abium").into(), symbol: "ABM".into(), timestamp_ms: rpc::now_ms(),
-        block_time_ms: num("block-ms", 1000)?, empty_block_ms: num("empty-ms", 30_000)?, max_block_txs: 10_000, min_fee: a.get("min-fee").unwrap_or("0.0001").into(),
-        validators, alloc,
+        name: a.get("name").unwrap_or("Abium").into(),
+        symbol: "ABM".into(),
+        timestamp_ms: rpc::now_ms(),
+        block_time_ms: num("block-ms", 1000)?,
+        empty_block_ms: num("empty-ms", 30_000)?,
+        max_block_txs: 10_000,
+        min_fee: a.get("min-fee").unwrap_or("0.0001").into(),
+        validators,
+        alloc,
+        governance_delay_ms: a.get("governance-delay-ms").map(|s| s.parse().map_err(|_| "--governance-delay-ms must be a number")).transpose()?,
+        block_version: types::BLOCK_VERSION,
     };
     g.check()?;
     g.initial_state()?;
@@ -102,51 +136,81 @@ fn cmd_genesis(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_run(a: &Args) -> Result<(), String> {
-    let genesis: Genesis = serde_json::from_str(&std::fs::read_to_string(a.need("genesis")?).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let genesis: Genesis =
+        serde_json::from_str(&std::fs::read_to_string(a.need("genesis")?).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let data = Path::new(a.need("data")?);
-    let list = |k: &str| -> Vec<String> { a.all(k).iter().flat_map(|s| s.split(',')).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect() };
+    let list =
+        |k: &str| -> Vec<String> { a.all(k).iter().flat_map(|s| s.split(',')).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect() };
     let (peers, follow) = (list("peers"), list("follow"));
-    let key = match a.get("key") { Some(_) => Some(load_key(a)?), None => None };
+    let key = match a.get("key") {
+        Some(_) => Some(load_key(a)?),
+        None => None,
+    };
     let t0 = Instant::now();
     let chain = Chain::open(data, genesis).map_err(|e| e.to_string())?;
     let is_validator = key.as_ref().is_some_and(|k| chain.validators().contains(&k.public()));
-    if key.is_some() && !is_validator { return Err("this key is not a validator of the network; run without --key to follow it".into()); }
-    if is_validator && !follow.is_empty() { return Err("a validator receives blocks from --peers, not from --follow".into()); }
-    eprintln!("abium: network {} (chain id {}), height {}, verified from disk in {:.2} s", chain.genesis.name, chain.genesis.chain_id, chain.height(), t0.elapsed().as_secs_f64());
-    let alone = chain.validators().len() == 1;
+    if key.is_some() && !is_validator && follow.is_empty() {
+        return Err(
+            "this key is not a validator of the network yet: add --follow to keep up with it until the others vote the key in, or run without --key"
+                .into(),
+        );
+    }
+    eprintln!(
+        "abium: network {} (chain id {}), height {}, verified from disk in {:.2} s",
+        chain.genesis.name,
+        chain.genesis.chain_id,
+        chain.height(),
+        t0.elapsed().as_secs_f64()
+    );
+    let alone = is_validator && chain.validators().len() == 1 && a.get("listen").is_none();
     let (block_ms, empty_ms) = (chain.genesis.block_time_ms, chain.genesis.empty_block_ms);
-    let shared = Arc::new(Mutex::new(chain));
+    let shared = Arc::new(RwLock::new(chain));
 
     let rpc_addr = a.get("rpc").unwrap_or("127.0.0.1:8645").to_string();
     let c = shared.clone();
     let rpc = move || rpc::serve(c, &rpc_addr).map_err(|e| format!("RPC {rpc_addr}: {e}"));
-    let Some(key) = key else {
-        if follow.is_empty() {
-            eprintln!("abium: no --key and no --follow: serving the blocks already on disk");
-        } else {
-            let c = shared.clone();
-            std::thread::spawn(move || follow::run(c, follow));
-        }
-        return rpc();
-    };
-    eprintln!("abium: validator {}", key.address());
+    if !follow.is_empty() {
+        let c = shared.clone();
+        std::thread::spawn(move || follow::run(c, follow));
+    } else if key.is_none() {
+        eprintln!("abium: no --key and no --follow: serving the blocks already on disk");
+    }
+    let Some(key) = key else { return rpc() };
+    if is_validator {
+        eprintln!("abium: validator {}", key.address());
+    } else {
+        eprintln!("abium: {} is not a validator yet, public key {}", key.address(), to_hex(&key.public().0));
+    }
     if !alone {
         let guard = guard::SignGuard::open(&data.join("sign-state.json"))?;
         let listen = a.need("listen")?;
-        std::thread::spawn(move || if let Err(e) = rpc() { eprintln!("abium: {e}"); std::process::exit(1); });
+        std::thread::spawn(move || {
+            if let Err(e) = rpc() {
+                eprintln!("abium: {e}");
+                std::process::exit(1);
+            }
+        });
         return net::run(shared, key, guard, listen, peers);
     }
     // a network with one validator needs no voting
     let c = shared.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(50));
-        let mut ch = c.lock().unwrap();
+        let mut ch = rpc::write(&c);
+        if ch.validators().len() > 1 {
+            eprintln!("abium: the network has several validators now: start this one with --listen and --peers");
+            std::process::exit(1);
+        }
         let since = rpc::now_ms().saturating_sub(ch.head().timestamp_ms);
         if (!ch.mempool.is_empty() && since >= block_ms) || since >= empty_ms {
             match ch.produce(&key, rpc::now_ms()) {
                 Ok(Some(b)) if !b.txs.is_empty() => eprintln!("abium: block #{}, {} transactions", b.header.height, b.txs.len()),
                 Ok(_) => {}
-                Err(e) => { eprintln!("abium: cannot produce a block: {e}"); drop(ch); std::thread::sleep(Duration::from_secs(1)); }
+                Err(e) => {
+                    eprintln!("abium: cannot produce a block: {e}");
+                    drop(ch);
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
         }
     });
@@ -161,15 +225,58 @@ fn cmd_transfer(a: &Args) -> Result<(), String> {
     let info = client::call(url, "abm_chainInfo", json!([]))?;
     let fee = parse_abm(a.get("fee").unwrap_or(info["min_fee"].as_str().unwrap_or("0.0001"))).ok_or("invalid fee")?;
     let acc = client::call(url, "abm_getAccount", json!([key.address().to_string()]))?;
-    let tx = Transaction { chain_id: info["chain_id"].as_u64().ok_or("no chain_id in the reply")? as u32, nonce: acc["pendingNonce"].as_u64().unwrap_or(0),
-        from: key.public(), to, amount, fee, memo: a.get("memo").unwrap_or("").as_bytes().to_vec(), timestamp_ms: rpc::now_ms(), nft: None }.sign(&key);
+    let tx = Transaction {
+        chain_id: info["chain_id"].as_u64().ok_or("no chain_id in the reply")? as u32,
+        nonce: acc["pendingNonce"].as_u64().unwrap_or(0),
+        from: key.public(),
+        to,
+        amount,
+        fee,
+        memo: a.get("memo").unwrap_or("").as_bytes().to_vec(),
+        timestamp_ms: rpc::now_ms(),
+        nft: None,
+        gov: None,
+    }
+    .sign(&key);
     let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
     println!("Sent: {} ABM → {to}\nFee: {} ABM\nTransaction: {}", fmt_abm(amount), fmt_abm(fee), id.as_str().unwrap_or(""));
     Ok(())
 }
 
-fn cmd_status(a: &Args) -> Result<(), String> {
-    let s = client::call(a.get("rpc").unwrap_or("http://127.0.0.1:8645"), "abm_status", json!([]))?;
+fn cmd_vote(a: &Args) -> Result<(), String> {
+    let url = a.get("rpc").unwrap_or("http://127.0.0.1:8645");
+    let key = load_key(a)?;
+    let (add, who) = match (a.get("add"), a.get("remove")) {
+        (Some(k), None) => (true, k),
+        (None, Some(k)) => (false, k),
+        _ => return Err("expected --add KEY or --remove KEY".into()),
+    };
+    let who =
+        crypto::PublicKey(codec::from_hex(who).and_then(|b| b.try_into().ok()).ok_or("a validator is named by its public key: 64 hex characters")?);
+    let op = gov::GovOp { key: who, add, withdraw: a.get("withdraw").is_some() };
+    let info = client::call(url, "abm_chainInfo", json!([]))?;
+    let fee = parse_abm(info["min_fee"].as_str().unwrap_or("0.0001")).ok_or("invalid fee")?;
+    let acc = client::call(url, "abm_getAccount", json!([key.address().to_string()]))?;
+    let tx = Transaction {
+        chain_id: info["chain_id"].as_u64().ok_or("no chain_id in the reply")? as u32,
+        nonce: acc["pendingNonce"].as_u64().unwrap_or(0),
+        from: key.public(),
+        to: key.address(),
+        amount: 0,
+        fee,
+        memo: vec![],
+        timestamp_ms: rpc::now_ms(),
+        nft: None,
+        gov: Some(op),
+    }
+    .sign(&key);
+    let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
+    println!("Vote sent: {} {}\nTransaction: {}", op.kind(), who.address(), id.as_str().unwrap_or(""));
+    Ok(())
+}
+
+fn cmd_show(a: &Args, method: &str) -> Result<(), String> {
+    let s = client::call(a.get("rpc").unwrap_or("http://127.0.0.1:8645"), method, json!([]))?;
     println!("{}", serde_json::to_string_pretty(&s).unwrap());
     Ok(())
 }
@@ -180,25 +287,52 @@ fn cmd_bench(a: &Args) -> Result<(), String> {
     let senders = 200usize;
     let v = Keypair::generate();
     let keys: Vec<Keypair> = (0..senders).map(|_| Keypair::generate()).collect();
-    let g = Genesis { chain_id: 7177, name: "bench".into(), symbol: "ABM".into(), timestamp_ms: 1, block_time_ms: 1000, empty_block_ms: 30_000,
-        max_block_txs: 10_000, min_fee: "0.0001".into(), validators: vec![to_hex(&v.public().0)],
-        alloc: keys.iter().map(|k| Alloc { address: k.address().to_string(), balance: "1000000".into() }).collect() };
+    let g = Genesis {
+        chain_id: 7177,
+        name: "bench".into(),
+        symbol: "ABM".into(),
+        timestamp_ms: 1,
+        block_time_ms: 1000,
+        empty_block_ms: 30_000,
+        max_block_txs: 10_000,
+        min_fee: "0.0001".into(),
+        validators: vec![to_hex(&v.public().0)],
+        alloc: keys.iter().map(|k| Alloc { address: k.address().to_string(), balance: "1000000".into() }).collect(),
+        governance_delay_ms: None,
+        block_version: types::BLOCK_VERSION,
+    };
     let dir = std::env::temp_dir().join(format!("abium-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut c = Chain::open(&dir, g).map_err(|e| e.to_string())?;
     let to = Keypair::generate().address();
     let t = Instant::now();
-    let txs: Vec<_> = (0..n).map(|i| {
-        let k = &keys[i % senders];
-        Transaction { chain_id: 7177, nonce: (i / senders) as u64, from: k.public(), to, amount: 1, fee: fee::CEILING, memo: vec![], timestamp_ms: 0, nft: None }.sign(k)
-    }).collect();
+    let txs: Vec<_> = (0..n)
+        .map(|i| {
+            let k = &keys[i % senders];
+            Transaction {
+                chain_id: 7177,
+                nonce: (i / senders) as u64,
+                from: k.public(),
+                to,
+                amount: 1,
+                fee: fee::CEILING,
+                memo: vec![],
+                timestamp_ms: 0,
+                nft: None,
+                gov: None,
+            }
+            .sign(k)
+        })
+        .collect();
     let sign_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let mut done = 0;
     let mut ts = 1000;
     while done < n {
         // the mempool holds up to 64 transactions per sender, so add them in portions
-        for tx in txs.iter().skip(done).take(senders * 60) { c.submit(tx.clone()).map_err(|e| e.to_string())?; }
+        for tx in txs.iter().skip(done).take(senders * 60) {
+            c.submit(tx.clone()).map_err(|e| e.to_string())?;
+        }
         ts += 1000;
         while !c.mempool.is_empty() {
             let b = c.produce(&v, ts).map_err(|e| e.to_string())?.ok_or("not our turn")?;
@@ -207,8 +341,12 @@ fn cmd_bench(a: &Args) -> Result<(), String> {
         }
     }
     let exec_s = t.elapsed().as_secs_f64();
-    println!("Transactions: {n}, blocks: {}\nSigning (client): {:.0} tx/s\nSignature check, execution, blocks, disk: {:.0} tx/s",
-        c.height(), n as f64 / sign_s, n as f64 / exec_s);
+    println!(
+        "Transactions: {n}, blocks: {}\nSigning (client): {:.0} tx/s\nSignature check, execution, blocks, disk: {:.0} tx/s",
+        c.height(),
+        n as f64 / sign_s,
+        n as f64 / exec_s
+    );
     std::fs::remove_dir_all(dir).ok();
     Ok(())
 }
@@ -222,11 +360,27 @@ fn main() {
         "genesis" => cmd_genesis(&a),
         "run" => cmd_run(&a),
         "transfer" => cmd_transfer(&a),
-        "status" => cmd_status(&a),
+        "vote" => cmd_vote(&a),
+        "status" => cmd_show(&a, "abm_status"),
+        "validators" => cmd_show(&a, "abm_validators"),
         "bench" => cmd_bench(&a),
         "address" => load_key(&a).map(|k| println!("{}", k.address())),
         "validate" => a.need("address").and_then(|s| Address::parse(s).map_err(String::from)).map(|x| println!("ok: {x}")),
-        _ => { println!("{}", include_str!("main.rs").lines().map_while(|l| l.strip_prefix("//!")).map(|l| l.strip_prefix("  ").unwrap_or(l)).collect::<Vec<_>>().join("\n")); Ok(()) }
+        _ => {
+            println!(
+                "{}",
+                include_str!("main.rs")
+                    .lines()
+                    .map_while(|l| l.strip_prefix("//!"))
+                    .map(|l| l.strip_prefix("  ").unwrap_or(l))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            Ok(())
+        }
     };
-    if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
+    if let Err(e) = r {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
 }

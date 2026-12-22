@@ -23,15 +23,30 @@ impl Default for Mempool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum PoolError { Duplicate, Full, SenderFull, NonceTooLow, NonceGap, Unfunded }
+pub enum PoolError {
+    Duplicate,
+    Full,
+    SenderFull,
+    NonceTooLow,
+    NonceGap,
+    Unfunded,
+}
 
 /// Everything the transfer takes from the sender.
-fn cost(t: &SignedTx) -> u128 { t.tx.amount.saturating_add(t.tx.fee) }
+fn cost(t: &SignedTx) -> u128 {
+    t.tx.amount.saturating_add(t.tx.fee)
+}
 
 impl Mempool {
-    pub fn len(&self) -> usize { self.by_id.len() }
-    pub fn is_empty(&self) -> bool { self.by_id.is_empty() }
-    pub fn get(&self, id: &Hash) -> Option<&SignedTx> { self.by_id.get(id) }
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+    pub fn get(&self, id: &Hash) -> Option<&SignedTx> {
+        self.by_id.get(id)
+    }
     pub fn pending_nonce(&self, a: &Address, state: &State) -> u64 {
         let base = state.get(a).nonce;
         self.by_sender.get(a).and_then(|m| m.keys().next_back().map(|n| n + 1)).unwrap_or(base).max(base)
@@ -45,40 +60,68 @@ impl Mempool {
     /// for everything already queued: otherwise unpayable transactions could occupy the queue for free.
     pub fn add(&mut self, tx: SignedTx, state: &State) -> Result<Hash, PoolError> {
         let id = tx.id();
-        if self.by_id.contains_key(&id) { return Err(PoolError::Duplicate); }
+        if self.by_id.contains_key(&id) {
+            return Err(PoolError::Duplicate);
+        }
         let (from, nonce) = (tx.tx.sender(), tx.tx.nonce);
         let acc = state.get(&from);
-        if nonce < acc.nonce { return Err(PoolError::NonceTooLow); }
+        if nonce < acc.nonce {
+            return Err(PoolError::NonceTooLow);
+        }
         let queue = self.by_sender.get(&from);
         let old = queue.and_then(|q| q.get(&nonce)).copied();
         match old {
-            Some(old) => if self.by_id[&old].tx.fee >= tx.tx.fee { return Err(PoolError::Duplicate); },
+            Some(old) => {
+                if self.by_id[&old].tx.fee >= tx.tx.fee {
+                    return Err(PoolError::Duplicate);
+                }
+            }
             None => {
-                if nonce > self.pending_nonce(&from, state) { return Err(PoolError::NonceGap); }
-                if queue.is_some_and(|q| q.len() >= MAX_PER_SENDER) { return Err(PoolError::SenderFull); }
+                if nonce > self.pending_nonce(&from, state) {
+                    return Err(PoolError::NonceGap);
+                }
+                if queue.is_some_and(|q| q.len() >= MAX_PER_SENDER) {
+                    return Err(PoolError::SenderFull);
+                }
             }
         }
         let queued = queue.into_iter().flatten().filter(|(n, _)| **n != nonce).fold(0u128, |s, (_, id)| s.saturating_add(cost(&self.by_id[id])));
-        if queued.saturating_add(cost(&tx)) > acc.balance { return Err(PoolError::Unfunded); }
+        if queued.saturating_add(cost(&tx)) > acc.balance {
+            return Err(PoolError::Unfunded);
+        }
         match old {
-            Some(old) => { self.by_id.remove(&old); }
-            None => if self.by_id.len() >= self.cap { self.make_room(&from, tx.tx.fee)?; },
+            Some(old) => {
+                self.by_id.remove(&old);
+            }
+            None => {
+                if self.by_id.len() >= self.cap {
+                    self.make_room(&from, tx.tx.fee)?;
+                }
+            }
         }
         self.by_sender.entry(from).or_default().insert(nonce, id);
         self.by_id.insert(id, tx);
-        if self.fresh.len() < MAX_TOTAL { self.fresh.push(id); }
+        if self.fresh.len() < MAX_TOTAL {
+            self.fresh.push(id);
+        }
         Ok(id)
     }
 
     /// The queue is full: drop the cheapest last transaction of another sender if the new one pays more.
     fn make_room(&mut self, from: &Address, fee: u128) -> Result<(), PoolError> {
-        let victim = self.by_sender.iter().filter(|(a, _)| *a != from)
-            .filter_map(|(a, q)| q.iter().next_back().map(|(n, id)| (self.by_id[id].tx.fee, *a, *n, *id))).min_by_key(|v| v.0);
+        let victim = self
+            .by_sender
+            .iter()
+            .filter(|(a, _)| *a != from)
+            .filter_map(|(a, q)| q.iter().next_back().map(|(n, id)| (self.by_id[id].tx.fee, *a, *n, *id)))
+            .min_by_key(|v| v.0);
         let Some((_, a, n, id)) = victim.filter(|v| v.0 < fee) else { return Err(PoolError::Full) };
         self.by_id.remove(&id);
         if let Some(q) = self.by_sender.get_mut(&a) {
             q.remove(&n);
-            if q.is_empty() { self.by_sender.remove(&a); }
+            if q.is_empty() {
+                self.by_sender.remove(&a);
+            }
         }
         Ok(())
     }
@@ -88,20 +131,26 @@ impl Mempool {
         let mut heads: BinaryHeap<(u128, Address, u64)> = BinaryHeap::new();
         for (addr, q) in &self.by_sender {
             let n = state.get(addr).nonce;
-            if let Some(id) = q.get(&n) { heads.push((self.by_id[id].tx.fee, *addr, n)); }
+            if let Some(id) = q.get(&n) {
+                heads.push((self.by_id[id].tx.fee, *addr, n));
+            }
         }
         let mut out = Vec::new();
         while let Some((_, addr, n)) = heads.pop() {
-            if out.len() >= limit { break; }
+            if out.len() >= limit {
+                break;
+            }
             let q = &self.by_sender[&addr];
             out.push(self.by_id[&q[&n]].clone());
-            if let Some(id) = q.get(&(n + 1)) { heads.push((self.by_id[id].tx.fee, addr, n + 1)); }
+            if let Some(id) = q.get(&(n + 1)) {
+                heads.push((self.by_id[id].tx.fee, addr, n + 1));
+            }
         }
         out
     }
 
-    /// After a block: drop included transactions, everything the sender can no longer pay for, and NFT actions that
-    /// have become impossible, for example when someone else has bought the item first.
+    /// After a block: drop included transactions, everything the sender can no longer pay for, and actions that have
+    /// become impossible, for example when someone else has bought the NFT first.
     pub fn prune(&mut self, state: &State) {
         let by_id = &mut self.by_id;
         self.by_sender.retain(|addr, q| {
@@ -109,7 +158,7 @@ impl Mempool {
             let mut spent = 0u128;
             let mut broke = false;
             q.retain(|n, id| {
-                let keep = *n >= acc.nonce && !broke && (*n != acc.nonce || state.nfts().check(&by_id[id].tx).is_ok()) && {
+                let keep = *n >= acc.nonce && !broke && (*n != acc.nonce || state.check_action(&by_id[id].tx).is_ok()) && {
                     spent = spent.saturating_add(cost(&by_id[id]));
                     spent <= acc.balance
                 };
@@ -131,7 +180,8 @@ mod tests {
     use crate::types::{Transaction, UNIT};
 
     fn mk(k: &Keypair, nonce: u64, amount: u128, fee: u128) -> SignedTx {
-        Transaction { chain_id: 1, nonce, from: k.public(), to: Address([9; 20]), amount, fee, memo: vec![], timestamp_ms: 0, nft: None }.sign(k)
+        Transaction { chain_id: 1, nonce, from: k.public(), to: Address([9; 20]), amount, fee, memo: vec![], timestamp_ms: 0, nft: None, gov: None }
+            .sign(k)
     }
 
     #[test]
@@ -177,7 +227,9 @@ mod tests {
     fn a_full_queue_still_accepts_higher_fees() {
         let ks: Vec<Keypair> = (0..4).map(|_| Keypair::generate()).collect();
         let mut s = State::default();
-        for k in &ks { s.credit(k.address(), 1000).unwrap(); }
+        for k in &ks {
+            s.credit(k.address(), 1000).unwrap();
+        }
         let mut p = Mempool { cap: 3, ..Mempool::default() };
         p.add(mk(&ks[0], 0, 1, 10), &s).unwrap();
         p.add(mk(&ks[0], 1, 1, 5), &s).unwrap();

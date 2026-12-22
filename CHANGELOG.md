@@ -1,0 +1,25 @@
+# Changes
+
+## 0.5.0
+
+- **Validators vote on the validator set.** More than 2/3 of them add or remove a validator, the change takes effect after 7 days. There is no administrator key. New commands: `abium vote`, `abium validators`. New RPC method: `abm_validators`.
+- A future validator can run its node with `--follow` and starts signing by itself once it is voted in.
+- NFTs: a creator can seal the collection and give up all power over it for good.
+- Reads the history of mainnet, whose first blocks carry no votes (`block_version` in `networks/mainnet.json`).
+- Security: an address with a character of several bytes could crash the node through the RPC.
+- RPC requests no longer wait for each other or hold up blocks, and statistics do not walk over the blocks of a day.
+- Tests: randomized input for everything that reads from outside, a load test, a network that replaces a validator.
+
+Nodes of version 0.4.0 stop at the first vote or seal. Please update.
+
+## 0.4.0
+
+- NFT editions with numbered copies.
+
+## 0.3.0
+
+- NFTs: issue, price, purchase and gift.
+
+## 0.2.0
+
+- First public version: BFT voting, full nodes that verify everything.

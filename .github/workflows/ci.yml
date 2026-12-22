@@ -2,15 +2,40 @@ name: tests
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # new advisories appear without a change here
 permissions:
   contents: read
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy && rustup default 1.92.0
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2 # known vulnerabilities, licenses, sources: see deny.toml
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --release --locked
+      - run: cargo test --release --locked -- --skip fuzz
       - run: cargo test --release --locked -- --ignored
       - run: cargo build --release --locked
       - run: python3 scripts/cluster-test.py
+      - run: python3 scripts/rpc-load-test.py
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ABIUM_FUZZ_SECONDS: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked fuzz -- --nocapture

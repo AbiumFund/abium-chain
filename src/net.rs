@@ -14,14 +14,14 @@ use crate::codec::{DecodeError, Reader, Writer};
 use crate::consensus::{msg_height, Action, Engine, Msg, Step, MAX_MSG};
 use crate::crypto::{hash, Hash, Keypair, PublicKey};
 use crate::guard::SignGuard;
-use crate::rpc::{now_ms, Deadline, Shared};
+use crate::rpc::{self, now_ms, Deadline, Shared};
 use crate::types::{Block, SignedTx, MAX_TX_BYTES};
 use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,7 +55,9 @@ pub enum Wire {
     Consensus(Msg),
     Tx(SignedTx),
     /// Request for blocks starting at `from`, sent by a node that is behind.
-    GetBlocks { from: u64 },
+    GetBlocks {
+        from: u64,
+    },
     Blocks(Vec<Block>),
 }
 
@@ -110,7 +112,11 @@ enum Event {
     /// A validator is reachable: a good moment to ask it for missing blocks.
     Connected(PublicKey),
     Wire(PublicKey, Wire),
-    Timeout { height: u64, step: Step, round: u32 },
+    Timeout {
+        height: u64,
+        step: Step,
+        round: u32,
+    },
 }
 
 // ---------- Handshake ----------
@@ -119,7 +125,8 @@ enum Event {
 struct Identity {
     key: Keypair,
     genesis: Hash,
-    validators: Vec<PublicKey>,
+    /// The validators and those who are about to join. Follows the chain.
+    expected: RwLock<Vec<PublicKey>>,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -154,7 +161,7 @@ impl Identity {
             return Err(invalid("another network"));
         }
         let peer = PublicKey(b[40..72].try_into().unwrap());
-        if peer == self.key.public() || !self.validators.contains(&peer) {
+        if peer == self.key.public() || !self.expected.read().unwrap().contains(&peer) {
             return Err(invalid("not a validator of this network"));
         }
         Ok((peer, b[72..].try_into().unwrap()))
@@ -163,7 +170,11 @@ impl Identity {
     fn check(&self, r: &mut impl Read, peer: &PublicKey, msg: &Hash) -> io::Result<()> {
         let mut sig = [0u8; 64];
         r.read_exact(&mut sig)?;
-        if peer.verify(msg, &sig) { Ok(()) } else { Err(invalid("the peer did not prove its key")) }
+        if peer.verify(msg, &sig) {
+            Ok(())
+        } else {
+            Err(invalid("the peer did not prove its key"))
+        }
     }
 
     /// Listener side: greeting, then the proof of the dialer, then our proof.
@@ -215,7 +226,11 @@ fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
     // memory grows with the data that really arrives, not with the announced length
     let mut buf = Vec::new();
     s.take(n as u64).read_to_end(&mut buf)?;
-    if buf.len() == n { Ok(buf) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+    if buf.len() == n {
+        Ok(buf)
+    } else {
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
 }
 
 /// Outgoing link to one configured address. `peer` is known while the link is up.
@@ -391,8 +406,12 @@ fn blocks_from(ch: &Chain, from: u64) -> Vec<Block> {
 pub fn run(chain: Shared, key: Keypair, guard: SignGuard, listen: &str, peers: Vec<String>) -> Result<(), String> {
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
     let id = {
-        let ch = chain.lock().unwrap();
-        Arc::new(Identity { key: key.duplicate(), genesis: ch.meta(0).expect("genesis").hash, validators: ch.validators().to_vec() })
+        let ch = rpc::read(&chain);
+        Arc::new(Identity {
+            key: key.duplicate(),
+            genesis: ch.meta(0).expect("genesis").hash,
+            expected: RwLock::new(ch.state.governance().expected()),
+        })
     };
     let (events, inbox) = sync_channel::<Event>(EVENT_QUEUE);
     {
@@ -405,6 +424,7 @@ pub fn run(chain: Shared, key: Keypair, guard: SignGuard, listen: &str, peers: V
     let mut last_sync = 0u64;
     let mut resend_at = 0u64;
     let mut served: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut seen = 0u64;
 
     loop {
         let event = match inbox.recv_timeout(TICK) {
@@ -413,7 +433,17 @@ pub fn run(chain: Shared, key: Keypair, guard: SignGuard, listen: &str, peers: V
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let now = now_ms();
-        let mut ch = chain.lock().unwrap();
+        let mut ch = rpc::write(&chain);
+        if ch.height() != seen {
+            seen = ch.height();
+            // the set of validators may have changed, and blocks may have come from elsewhere (--follow)
+            let expected = ch.state.governance().expected();
+            if *id.expected.read().unwrap() != expected {
+                eprintln!("abium: validators: {}, about to join: {}", ch.validators().len(), expected.len() - ch.validators().len());
+                *id.expected.write().unwrap() = expected;
+            }
+            started &= eng.height == seen + 1;
+        }
         match event {
             Some(Event::Connected(peer)) => {
                 outbox.send_to(&peer, &Wire::GetBlocks { from: ch.height() + 1 });
@@ -501,11 +531,11 @@ mod tests {
     fn wire_roundtrip() {
         let k = Keypair::generate();
         let v = sign_vote(&k, Kind::Prevote, 3, 1, None);
-        match Wire::decode(&Wire::Consensus(Msg::Vote(v)).encode()).ok().expect("decodes") {
+        match Wire::decode(&Wire::Consensus(Msg::Vote(v)).encode()).expect("decodes") {
             Wire::Consensus(Msg::Vote(b)) => assert!(b.verify() && b.height == 3 && b.round == 1),
             _ => panic!("wrong message"),
         }
-        match Wire::decode(&Wire::GetBlocks { from: 5 }.encode()).ok().expect("decodes") {
+        match Wire::decode(&Wire::GetBlocks { from: 5 }.encode()).expect("decodes") {
             Wire::GetBlocks { from } => assert_eq!(from, 5),
             _ => panic!("wrong message"),
         }
@@ -514,7 +544,7 @@ mod tests {
     }
 
     fn identity(key: &Keypair, all: &[PublicKey]) -> Arc<Identity> {
-        Arc::new(Identity { key: key.duplicate(), genesis: [3; 32], validators: all.to_vec() })
+        Arc::new(Identity { key: key.duplicate(), genesis: [3; 32], expected: RwLock::new(all.to_vec()) })
     }
 
     /// Runs both sides of the handshake over a real socket.
@@ -551,7 +581,7 @@ mod tests {
         s.write_all(&w.finish()).unwrap();
         assert!(t.join().unwrap().is_err());
         // another network
-        let other = Arc::new(Identity { key: a.duplicate(), genesis: [4; 32], validators: set.to_vec() });
+        let other = Arc::new(Identity { key: a.duplicate(), genesis: [4; 32], expected: RwLock::new(set.to_vec()) });
         assert!(shake(other, identity(&b, &set)).0.is_err());
     }
 

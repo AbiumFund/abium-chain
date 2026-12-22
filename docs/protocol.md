@@ -1,6 +1,6 @@
 # Protocol
 
-This document describes the formats of version 1 and the NFT transactions, version 2. The code is the reference if the two disagree, and such a disagreement is a bug worth reporting.
+This document describes transfers (version 1), NFT transactions (version 2) and votes on the validator set (version 3). The code is the reference if the two disagree, and such a disagreement is a bug worth reporting.
 
 ## Encoding
 
@@ -44,6 +44,7 @@ An NFT transaction has version = 2 and the fields of a transfer with an empty me
 | set the price of a copy | 6, id (32), number (4), price (16) | own address, 0 |
 | buy a copy | 7, id (32), number (4) | the owner, exactly the price |
 | give a copy | 8, id (32), number (4) | the new owner, 0 |
+| seal the creator | 9 | own address, 0 |
 
 The id of an item is `H("nft-id", creator ‖ content)`, where the content is the plain BLAKE3 hash of the picture file. One creator can therefore issue one picture only once, but anyone can issue the same picture under their own address: check the creator. The picture itself is not on the chain.
 
@@ -53,13 +54,31 @@ A price of 0 means not for sale. A purchase or a gift sets the price to 0. The b
 
 In actions 6, 7 and 8, number 0 means the next new copy. New copies belong to the creator, who alone sets their price and can give them away, also to their own address. Any other number means that copy, and only its owner can sell it or give it away. Creators can turn a single item into an edition while they still own it; its id stays the same.
 
-Actions 5 to 8 need a node of version 0.4.0 (mainnet: 0.1.2), actions 1 to 4 a node of version 0.3.0 (mainnet: 0.1.1). An older node cannot read a newer action and stops at the first block that contains one.
+**Sealing.** A creator with at least one edition can give up all power over the collection, for good. From then on nobody, the creator included, can issue anything else under this address, change the price of new copies, take them off sale or give them away. New copies stay on sale at the last price until the edition is sold out, and the price goes to the creator's address. Owners of copies are not affected.
+
+Action 9 needs a node of version 0.5.0 (mainnet: 0.1.3), actions 5 to 8 version 0.4.0 (mainnet: 0.1.2), actions 1 to 4 version 0.3.0 (mainnet: 0.1.1). An older node cannot read a newer action and stops at the first block that contains one.
+
+## Votes on the validator set
+
+A vote has version = 3 and the fields of a transfer to the own address with amount 0 and an empty memo. After the time comes the action (1) and the public key it is about (32): 1 add, 2 remove, 3 withdraw a vote to add, 4 withdraw a vote to remove. The fee is the same as for transfers.
+
+- Only current validators vote, one vote each. There is no administrator key and no other way to change the set.
+- A change needs more than 2/3 of the current validators. With a majority it is scheduled and takes effect after **7 days**, by the time in the blocks. If votes are withdrawn meanwhile and the majority is gone, it is off, and a new majority starts a new week.
+- At most one change takes effect per block. The new set is in force from the next block, and every other open proposal needs a majority of the new set.
+- A validator that is removed takes its votes along. Proposals without a majority are forgotten after 30 days. A validator can support 10 proposals at a time.
+- A removal never leaves fewer than 4 validators, and there are at most 100.
+
+After the first vote the state root becomes `H("state-gov", state root ‖ governance root)`. The governance root is `H("governance", count ‖ keys of the validators ‖ count ‖ proposals)`, each proposal as key (32), 1 for adding or 0 for removing (1), time of the first vote (8), time it takes effect or 0 (8), count and keys of the voters. Counts are varints. Proposals are sorted by key, removals first.
+
+Votes need a node of version 0.5.0. `abium vote` sends one, `abium validators` shows the set and everything that is being voted on.
 
 ## Blocks
 
-Header: version = 1 (1), chain id (4), height (8), previous block hash (32), time in ms (8), proposer's public key (32), transfer root (32), state root (32), number of transfers (4). The block hash is `H("block", header)`; the proposer signs `H("block-sign", header)`.
+Header: version = 2 (1), chain id (4), height (8), previous block hash (32), time in ms (8), proposer's public key (32), transfer root (32), state root (32), number of transfers (4). The block hash is `H("block", header)`; the proposer signs `H("block-sign", header)`.
 
 An encoded block is header, signature, varint count and `bytes` of each transfer, varint count of votes and, for each vote, voter (32), round (4) and signature (64). Votes are not part of the block hash.
+
+The first blocks of mainnet have version 1. They end after the transfers, without any votes: the signature of the only validator is all there is. Such blocks are valid only while there is a single validator, and never after a block of version 2.
 
 Block 0 is unsigned and commits to the whole genesis file, so two networks never share a history.
 
@@ -73,7 +92,7 @@ The minimum fee of a block follows from the block before it and is never stored.
 
 ## Consensus
 
-The validators are listed in genesis. A quorum is more than 2/3 of them. Each height runs in rounds:
+The first validators are listed in genesis, later ones are [voted in](#votes-on-the-validator-set). A quorum is more than 2/3 of them. Each height runs in rounds:
 
 1. **Propose.** The proposer of the round, chosen in turn, sends a block. If an earlier round had a quorum of prevotes for a block, it proposes that block again and names the round.
 2. **Prevote.** A validator prevotes for a valid block unless it is locked on another one, and for nothing if the proposal is missing, late or invalid.
@@ -90,8 +109,8 @@ A vote is signed over `H("vote", kind ‖ height ‖ round ‖ flag ‖ block ha
 
 ## Between validators
 
-TCP frames with a 4-byte length. Both sides send `ABIUM/1\n`, the genesis hash, their public key and a random value, then sign the values of both sides together with their role. Only validators from genesis are accepted. The traffic is authenticated at the start but not encrypted; every vote, block and transfer carries its own signature.
+TCP frames with a 4-byte length. Both sides send `ABIUM/1\n`, the genesis hash, their public key and a random value, then sign the values of both sides together with their role. Only validators are accepted, and those whose admission is already scheduled. The traffic is authenticated at the start but not encrypted; every vote, block and transfer carries its own signature.
 
 ## RPC
 
-JSON-RPC 2.0 over HTTP POST. The methods for wallets and applications are described in the [developer guide](https://abiumhub.ru/developers). NFTs are read with `abm_getNft [id, number]`, `abm_nftsByOwner [address, limit, offset]`, `abm_nftsByCreator [address, limit, offset]`, `abm_nftOffers [id, limit, offset]` and `abm_nftHistory [id, limit, number]`. Without a number, `abm_getNft` returns the whole edition and `abm_nftHistory` the history of all its copies. Full nodes also use `abm_getRawBlocks [from, count]`, which returns encoded blocks in hex.
+JSON-RPC 2.0 over HTTP POST. The methods for wallets and applications are described in the [developer guide](https://abiumhub.ru/developers). `abm_validators` returns the validators and all open proposals. NFTs are read with `abm_getNft [id, number]`, `abm_nftsByOwner [address, limit, offset]`, `abm_nftsByCreator [address, limit, offset]`, `abm_nftOffers [id, limit, offset]` and `abm_nftHistory [id, limit, number]`. Without a number, `abm_getNft` returns the whole edition and `abm_nftHistory` the history of all its copies. Full nodes also use `abm_getRawBlocks [from, count]`, which returns encoded blocks in hex.

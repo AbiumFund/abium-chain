@@ -12,7 +12,9 @@ pub const STEP: u128 = 1_000_000_000_000;
 /// Ceiling: 1 ABM. A transfer never costs more, even under attack.
 pub const CEILING: u128 = 1_000_000_000_000_000_000;
 
-fn round_up(v: u128) -> u128 { v.div_ceil(STEP).max(1) * STEP }
+fn round_up(v: u128) -> u128 {
+    v.div_ceil(STEP).max(1) * STEP
+}
 
 /// Minimum fee of the next block. `fee` was in force in this block, `txs` is its number of transfers,
 /// `elapsed_ms` the time since the previous block, `slot_ms` the block interval from genesis.
@@ -26,10 +28,14 @@ pub fn next(fee: u128, floor: u128, txs: u32, elapsed_ms: u64, slot_ms: u64) -> 
         let over = (n - target).min(target);
         return (fee + round_up(fee * over / target / MAX_CHANGE)).clamp(floor, top);
     }
-    if n == target { return fee.clamp(floor, top); }
+    if n == target {
+        return fee.clamp(floor, top);
+    }
     let mut f = fee;
     for _ in 0..slots.min(1000) {
-        if f <= floor { break; }
+        if f <= floor {
+            break;
+        }
         f = f.saturating_sub(round_up(f * (target - n) / target / MAX_CHANGE));
     }
     f.clamp(floor, top)
@@ -38,7 +44,11 @@ pub fn next(fee: u128, floor: u128, txs: u32, elapsed_ms: u64, slot_ms: u64) -> 
 /// What to suggest to a wallet: exactly the minimum in a calm network, 25 % more under load,
 /// so the transfer passes even if the fee rises two more steps while the user signs.
 pub fn suggested(next: u128, floor: u128) -> u128 {
-    if next <= floor { floor } else { round_up(next + next / 4).min(CEILING.max(floor)) }
+    if next <= floor {
+        floor
+    } else {
+        round_up(next + next / 4).min(CEILING.max(floor))
+    }
 }
 
 #[cfg(test)]
@@ -48,7 +58,9 @@ mod tests {
 
     #[test]
     fn quiet_network_stays_at_the_floor() {
-        for txs in [0, 1, 49, 50] { assert_eq!(next(FLOOR, FLOOR, txs, 1000, 1000), FLOOR); }
+        for txs in [0, 1, 49, 50] {
+            assert_eq!(next(FLOOR, FLOOR, txs, 1000, 1000), FLOOR);
+        }
         assert_eq!(next(FLOOR, FLOOR, 0, 30_000, 1000), FLOOR);
         assert_eq!(suggested(FLOOR, FLOOR), FLOOR);
     }
@@ -60,7 +72,11 @@ mod tests {
         // the same 100 transfers over 30 seconds are no load
         assert_eq!(next(FLOOR, FLOOR, 100, 30_000, 1000), FLOOR);
         let mut f = FLOOR;
-        for _ in 0..500 { let n = next(f, FLOOR, 10_000, 1000, 1000); assert!(n >= f && n <= f + f / 8 + STEP); f = n; }
+        for _ in 0..500 {
+            let n = next(f, FLOOR, 10_000, 1000, 1000);
+            assert!(n >= f && n <= f + f / 8 + STEP);
+            f = n;
+        }
         assert_eq!(f, CEILING);
         assert_eq!(suggested(f, FLOOR), CEILING);
     }
@@ -68,7 +84,12 @@ mod tests {
     fn falls_back_when_the_load_is_gone() {
         let mut f = CEILING;
         let mut blocks = 0;
-        while f > FLOOR { let n = next(f, FLOOR, 0, 1000, 1000); assert!(n < f); f = n; blocks += 1; }
+        while f > FLOOR {
+            let n = next(f, FLOOR, 0, 1000, 1000);
+            assert!(n < f);
+            f = n;
+            blocks += 1;
+        }
         assert_eq!(f, FLOOR);
         assert!(blocks < 120, "{blocks}");
         // 30 s of silence count as 30 intervals; a long silence neither loops forever nor goes below the floor

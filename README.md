@@ -11,16 +11,23 @@ We would rather state this plainly than have you find out.
 | | Mainnet | Testnet |
 |---|---|---|
 | Chain id | 7177 | 7178 |
-| Validators | 1, run by the Abium team | 4, all run by the Abium team on one server |
-| Software | branch [`mainnet`](../../tree/mainnet), without voting | branch `master`, BFT voting |
+| Consensus | Proof of Authority with one validator | BFT, more than 2/3 of 4 validators |
+| Who runs them | the Abium team | the Abium team, all four on one server |
+| Changing the validators | only with a new version, see below | by votes of the validators, 7 days in advance |
+| Software | branch [`mainnet`](../../tree/mainnet), 0.1.3 | branch `master`, 0.5.0 |
 | Supply | 21,000,000 ABM, allocated to one team address in genesis | 1,000,000 test ABM without value |
 
-- Mainnet is **not decentralized yet**. You trust one validator to stay online and not to censor transfers.
+- Mainnet is **not decentralized yet**. You trust one validator to stay online, not to censor transfers and not to rewrite recent blocks. It cannot move your ABM.
 - The code has had an [internal review](docs/security-review.md). It has had **no independent audit**.
 - There are no smart contracts. The chain transfers ABM and records who owns which NFT, and nothing else.
 - Nothing here is an offer or a promise of income.
 
-What comes next: independent validators on the testnet, an [independent audit](docs/audit-scope.md), then several validators on mainnet.
+**Where this is going:** the team should not be able to decide anything alone. The code for that is here: validators are [added and removed by votes](docs/protocol.md#votes-on-the-validator-set), without an administrator key, and it runs on the testnet. Code is not enough, though: as long as all validators are ours, so are all votes. Next steps:
+
+1. Independent validators on the testnet, until Abium holds at most one of seven. [Become one](docs/validator.md).
+2. Mainnet moves to this version. Its history stays: this version already reads it.
+3. An [independent audit](docs/audit-scope.md).
+4. The same operators join mainnet by the same votes.
 
 ## Try it
 
@@ -41,6 +48,7 @@ Test coins are free: [abiumhub.ru/testnet](https://abiumhub.ru/testnet).
 
 - [Run a full node](docs/full-node.md)
 - [Become a validator](docs/validator.md)
+- [Build the same binary as we do](docs/build.md)
 
 ## How it works
 
@@ -52,6 +60,7 @@ Test coins are free: [abiumhub.ru/testnet](https://abiumhub.ru/testnet).
 | NFTs | single items and editions with numbered copies are built into the chain; a purchase swaps ABM and the item in one transaction |
 | Fees | start at 0.0001 ABM and follow network load, at most 12.5 % per second |
 | Consensus | Byzantine fault tolerant voting, similar to Tendermint; a block is final with more than 2/3 of the validators |
+| Governance | validators vote on who is a validator; more than 2/3 and a delay of 7 days; no administrator key |
 | Blocks | every second when there are transfers, a heartbeat block otherwise |
 | Storage | one append-only file with checksums; every block is checked and executed again at start |
 | RPC | JSON-RPC 2.0, methods `abm_*` |
@@ -61,9 +70,10 @@ The byte-level description is in [docs/protocol.md](docs/protocol.md).
 ## Tests
 
 ```sh
-cargo test --release                  # unit tests and 200 simulated networks
+cargo test --release                  # unit tests, randomized input, 200 simulated networks
 cargo test --release -- --ignored     # proves that the simulation can detect a fork
-python3 scripts/cluster-test.py       # five real nodes, killed and restarted
+python3 scripts/cluster-test.py       # six real nodes: killed, restarted, one voted in and one voted out
+python3 scripts/rpc-load-test.py      # requests do not hold up blocks
 ```
 
 The simulation loses 20 % of all messages, restarts validators every few seconds and makes one of four validators dishonest. The test fails if two blocks ever become final at one height or if the network stops.

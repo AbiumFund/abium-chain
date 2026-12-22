@@ -47,4 +47,4 @@ Build the new version and restart. All blocks on disk are checked again at start
 
 ## Mainnet
 
-Mainnet still runs the earlier version from the [`mainnet`](https://github.com/AbiumFund/abium-chain/tree/mainnet) branch, whose blocks carry no votes, so this version cannot follow it yet. Its RPC is `https://abiumhub.ru/rpc`.
+Mainnet still runs the earlier version from the [`mainnet`](https://github.com/AbiumFund/abium-chain/tree/mainnet) branch. This version reads and verifies its whole history (`networks/mainnet.json`), but the mainnet node does not hand out raw blocks yet, so there is nothing to follow until it moves to this version. Its RPC is `https://abiumhub.ru/rpc`.

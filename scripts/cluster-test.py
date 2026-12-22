@@ -2,7 +2,8 @@
 """Runs a real network on localhost: four validators and one full node that follows them without a key.
 
 Checks a transfer sent through the full node, the loss of one validator, a halt without a quorum, recovery after
-every validator is killed at once, and that all nodes hold identical blocks. Takes about 40 seconds.
+every validator is killed at once, a fifth validator voted in and another one voted out, and that all nodes hold
+identical blocks. Takes about 70 seconds.
 
     cargo build --release && python3 scripts/cluster-test.py
 
@@ -13,7 +14,8 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BIN = os.environ.get("ABIUM_BIN", os.path.join(REPO, "target", "release", "abium"))
 BASE = int(os.environ.get("BASE_PORT", "19200"))
 DIR = tempfile.mkdtemp(prefix="abium-cluster-")
-VALIDATORS, FOLLOWER = [1, 2, 3, 4], 5
+VALIDATORS, FOLLOWER, NEWCOMER = [1, 2, 3, 4], 5, 6
+DELAY_MS = 4000
 procs = {}
 
 
@@ -55,11 +57,11 @@ def wait(what, seconds, check):
 
 def start(i):
     args = [BIN, "run", "--data", f"node{i}", "--genesis", "genesis.json", "--rpc", f"127.0.0.1:{rpc_port(i)}"]
-    if i == FOLLOWER:
-        args += ["--follow", ",".join(f"http://127.0.0.1:{rpc_port(j)}" for j in VALIDATORS[:2])]
-    else:
+    if i in (FOLLOWER, NEWCOMER):
+        args += ["--follow", ",".join(f"http://127.0.0.1:{rpc_port(j)}" for j in (2, 3))]
+    if i != FOLLOWER:
         args += ["--key", f"k{i}.json", "--pass-file", "pass.txt", "--listen", f"127.0.0.1:{p2p(i)}",
-                 "--peers", ",".join(f"127.0.0.1:{p2p(j)}" for j in VALIDATORS if j != i)]
+                 "--peers", ",".join(f"127.0.0.1:{p2p(j)}" for j in VALIDATORS + [NEWCOMER] if j != i)]
     with open(os.path.join(DIR, f"node{i}.log"), "a") as log:
         procs[i] = subprocess.Popen(args, cwd=DIR, stdout=log, stderr=log)
 
@@ -71,21 +73,63 @@ def crash(*nodes):
         procs[i].wait()
 
 
+def vote(i, *what):
+    return subprocess.run([BIN, "vote", "--key", f"k{i}.json", "--pass-file", "pass.txt", *what, "--rpc", f"http://127.0.0.1:{rpc_port(2)}"],
+                          cwd=DIR, capture_output=True, text=True)
+
+
+def governance(address):
+    key = {i: json.load(open(os.path.join(DIR, f"k{i}.json")))["public_key"] for i in (1, NEWCOMER)}
+    members = lambda i: [v["address"] for v in rpc(i, "abm_validators")["validators"]]
+    everyone = VALIDATORS + [FOLLOWER, NEWCOMER]
+    start(NEWCOMER)
+    wait("a future validator follows the network", 20, lambda: height(NEWCOMER) >= height(2) > 0)
+    if vote(NEWCOMER, "--add", key[NEWCOMER]).returncode == 0 or vote(FOLLOWER, "--add", key[NEWCOMER]).returncode == 0:
+        raise SystemExit("FAILED: someone who is not a validator has voted")
+    vote(1, "--add", key[NEWCOMER]), vote(2, "--add", key[NEWCOMER])
+    time.sleep(DELAY_MS / 1000 + 4)
+    if len(members(2)) != 4 or rpc(2, "abm_validators")["proposals"][0]["effectiveAt"] is not None:
+        raise SystemExit("FAILED: two votes of four changed the validators")
+    print("ok  two votes of four change nothing", flush=True)
+    t0 = time.time()
+    vote(3, "--add", key[NEWCOMER])
+    wait("the third vote brings the fifth validator in", 25, lambda: all(address[NEWCOMER] in members(i) for i in everyone))
+    if time.time() - t0 < DELAY_MS / 1000:
+        raise SystemExit("FAILED: the change did not wait for the delay")
+    h = height(2)
+    made = lambda i, since: any(b["proposer"] == address[i] for b in rpc(2, "abm_recentBlocks", 100) if b["height"] > since)
+    wait("the new validator produces blocks", 30, lambda: made(NEWCOMER, h))
+    for i in (2, 3, 4, NEWCOMER):
+        vote(i, "--remove", key[1])
+    wait("four votes of five take the first validator out", 25, lambda: all(address[1] not in members(i) for i in everyone))
+    h = height(2) + 1
+    crash(1)
+    wait("the network goes on without the removed validator", 30, lambda: height(2) >= h + 6)
+    if made(1, h):
+        raise SystemExit("FAILED: a removed validator still produces blocks")
+    start_removed = subprocess.run([BIN, "run", "--data", "node1", "--genesis", "genesis.json", "--rpc", f"127.0.0.1:{rpc_port(9)}", "--key", "k1.json",
+                                    "--pass-file", "pass.txt", "--listen", f"127.0.0.1:{p2p(1)}"], cwd=DIR, capture_output=True, text=True, timeout=10)
+    if "not a validator" not in start_removed.stderr:
+        raise SystemExit("FAILED: a removed validator started as a validator")
+    VALIDATORS.remove(1)
+
+
 def main():
     with open(os.path.join(DIR, "pass.txt"), "w") as f:
         f.write(os.urandom(16).hex())
-    for i in range(1, 6):
+    for i in range(1, 7):
         cli("keygen", "--out", f"k{i}.json", "--pass-file", "pass.txt")
-    address = {i: json.load(open(os.path.join(DIR, f"k{i}.json")))["address"] for i in range(1, 6)}
+    address = {i: json.load(open(os.path.join(DIR, f"k{i}.json")))["address"] for i in range(1, 7)}
     cli("genesis", *[a for i in VALIDATORS for a in ("--validator", f"k{i}.json")], "--alloc", f"{address[5]}=1000000",
-        "--chain-id", "7199", "--empty-ms", "2000", "--out", "genesis.json")
+        *[a for i in VALIDATORS + [NEWCOMER] for a in ("--alloc", f"{address[i]}=1")],
+        "--chain-id", "7199", "--empty-ms", "1000", "--governance-delay-ms", str(DELAY_MS), "--out", "genesis.json")
     for i in VALIDATORS + [FOLLOWER]:
         start(i)
     wait("four validators produce blocks and the full node follows", 20, lambda: min(map(height, VALIDATORS + [FOLLOWER])) >= 2)
 
     cli("transfer", "--key", "k5.json", "--pass-file", "pass.txt", "--to", address[1], "--amount", "1.5",
         "--rpc", f"http://127.0.0.1:{rpc_port(FOLLOWER)}")
-    paid = lambda i: float(rpc(i, "abm_getAccount", address[1])["balanceAbm"]) >= 1.5
+    paid = lambda i: float(rpc(i, "abm_getAccount", address[1])["balanceAbm"]) >= 2.5
     wait("a transfer sent through the full node reaches every node", 15, lambda: all(map(paid, VALIDATORS + [FOLLOWER])))
 
     crash(3)
@@ -112,11 +156,12 @@ def main():
     second = subprocess.run([BIN, "run", "--data", "node1", "--genesis", "genesis.json", "--rpc", f"127.0.0.1:{rpc_port(9)}"], cwd=DIR, capture_output=True, text=True, timeout=10)
     if second.returncode == 0 or "another node" not in second.stderr:
         raise SystemExit("FAILED: two nodes opened the same data")
-    top = min(map(height, VALIDATORS + [FOLLOWER]))
-    chains = [[rpc(i, "abm_getBlock", x)["hash"] for x in range(top + 1)] for i in VALIDATORS + [FOLLOWER]]
+    governance(address)
+    top = min(map(height, VALIDATORS + [FOLLOWER, NEWCOMER]))
+    chains = [[rpc(i, "abm_getBlock", x)["hash"] for x in range(top + 1)] for i in VALIDATORS + [FOLLOWER, NEWCOMER]]
     if any(c != chains[0] for c in chains):
         raise SystemExit("FAILED: nodes hold different blocks")
-    print(f"ok  all five nodes hold the same {top + 1} blocks")
+    print(f"ok  all six nodes hold the same {top + 1} blocks")
 
 
 try:

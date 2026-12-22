@@ -1,14 +1,18 @@
-//! Network state: balances and nonces of accounts, and the rules for executing transfers.
+//! Network state: balances and nonces of accounts, NFTs, the validator set, and the rules for executing transactions.
 
 use crate::codec::Writer;
 use crate::crypto::{hash, Address, Hash};
+use crate::gov::{Change, Governance};
 use crate::nft::Items;
-use crate::types::{fmt_abm, merkle_root, SignedTx};
+use crate::types::{fmt_abm, merkle_root, SignedTx, Transaction};
 use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Account { pub balance: u128, pub nonce: u64 }
+pub struct Account {
+    pub balance: u128,
+    pub nonce: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxError {
@@ -20,6 +24,7 @@ pub enum TxError {
     Overflow,
     SelfTransfer,
     Nft(&'static str),
+    Governance(&'static str),
 }
 impl fmt::Display for TxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -31,39 +36,79 @@ impl fmt::Display for TxError {
             TxError::Insufficient { have, need } => write!(f, "not enough funds: {} ABM available, {} ABM needed", fmt_abm(*have), fmt_abm(*need)),
             TxError::Overflow => write!(f, "amount overflow"),
             TxError::SelfTransfer => write!(f, "transfer to the same address"),
-            TxError::Nft(s) => write!(f, "{s}"),
+            TxError::Nft(s) | TxError::Governance(s) => write!(f, "{s}"),
         }
     }
 }
 
 #[derive(Clone, Default)]
-pub struct State { accounts: HashMap<Address, Account>, nfts: Items }
+pub struct State {
+    accounts: HashMap<Address, Account>,
+    nfts: Items,
+    gov: Governance,
+}
 
 impl State {
-    pub fn get(&self, a: &Address) -> Account { self.accounts.get(a).copied().unwrap_or_default() }
+    pub fn get(&self, a: &Address) -> Account {
+        self.accounts.get(a).copied().unwrap_or_default()
+    }
     pub fn credit(&mut self, a: Address, v: u128) -> Result<(), TxError> {
         let acc = self.accounts.entry(a).or_default();
         acc.balance = acc.balance.checked_add(v).ok_or(TxError::Overflow)?;
         Ok(())
     }
-    pub fn nfts(&self) -> &Items { &self.nfts }
-    pub fn accounts(&self) -> usize { self.accounts.len() }
-    pub fn total_supply(&self) -> u128 { self.accounts.values().map(|a| a.balance).sum() }
+    pub fn nfts(&self) -> &Items {
+        &self.nfts
+    }
+    pub fn governance(&self) -> &Governance {
+        &self.gov
+    }
+    pub fn set_governance(&mut self, g: Governance) {
+        self.gov = g;
+    }
+    /// Closes a block after its transactions: changes of the validator set that are due take effect.
+    pub fn end_block(&mut self, timestamp_ms: u64) -> Option<Change> {
+        self.gov.end_block(timestamp_ms)
+    }
+    /// Is the NFT action or the vote of this transaction still possible?
+    pub fn check_action(&self, t: &Transaction) -> Result<(), TxError> {
+        self.nfts.check(t).and_then(|()| self.gov.check(t))
+    }
+    pub fn accounts(&self) -> usize {
+        self.accounts.len()
+    }
+    pub fn total_supply(&self) -> u128 {
+        self.accounts.values().map(|a| a.balance).sum()
+    }
 
     /// Checks without changing the state: signature, network, nonce, fee, balance.
-    pub fn check(&self, t: &SignedTx, chain_id: u32, min_fee: u128) -> Result<(), TxError> { self.check_with(t, chain_id, min_fee, true) }
+    pub fn check(&self, t: &SignedTx, chain_id: u32, min_fee: u128) -> Result<(), TxError> {
+        self.check_with(t, chain_id, min_fee, true)
+    }
     /// `verify_sig = false`: the signature was already checked when the transaction entered the queue.
     pub fn check_with(&self, t: &SignedTx, chain_id: u32, min_fee: u128, verify_sig: bool) -> Result<(), TxError> {
-        if t.tx.chain_id != chain_id { return Err(TxError::WrongChain); }
-        if t.tx.fee < min_fee { return Err(TxError::FeeTooLow { min: min_fee }); }
+        if t.tx.chain_id != chain_id {
+            return Err(TxError::WrongChain);
+        }
+        if t.tx.fee < min_fee {
+            return Err(TxError::FeeTooLow { min: min_fee });
+        }
         let from = t.tx.sender();
-        if from == t.tx.to && t.tx.nft.is_none() { return Err(TxError::SelfTransfer); }
+        if from == t.tx.to && t.tx.nft.is_none() && t.tx.gov.is_none() {
+            return Err(TxError::SelfTransfer);
+        }
         let acc = self.get(&from);
-        if t.tx.nonce != acc.nonce { return Err(TxError::BadNonce { expected: acc.nonce, got: t.tx.nonce }); }
+        if t.tx.nonce != acc.nonce {
+            return Err(TxError::BadNonce { expected: acc.nonce, got: t.tx.nonce });
+        }
         let need = t.tx.amount.checked_add(t.tx.fee).ok_or(TxError::Overflow)?;
-        if acc.balance < need { return Err(TxError::Insufficient { have: acc.balance, need }); }
-        self.nfts.check(&t.tx)?;
-        if verify_sig && !t.verify_signature() { return Err(TxError::BadSignature); }
+        if acc.balance < need {
+            return Err(TxError::Insufficient { have: acc.balance, need });
+        }
+        self.check_action(&t.tx)?;
+        if verify_sig && !t.verify_signature() {
+            return Err(TxError::BadSignature);
+        }
         Ok(())
     }
 
@@ -83,6 +128,7 @@ impl State {
         self.credit(t.tx.to, t.tx.amount)?;
         self.credit(proposer, t.tx.fee)?;
         self.nfts.apply(&t.tx);
+        self.gov.apply(&t.tx);
         Ok(())
     }
 
@@ -90,17 +136,23 @@ impl State {
     pub fn root(&self) -> Hash {
         let mut items: Vec<(&Address, &Account)> = self.accounts.iter().filter(|(_, a)| a.balance > 0 || a.nonce > 0).collect();
         items.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let leaves: Vec<Hash> = items.iter().map(|(addr, a)| {
-            let mut w = Writer::new();
-            w.fixed(&addr.0).u128(a.balance).u64(a.nonce);
-            hash("account", &w.finish())
-        }).collect();
+        let leaves: Vec<Hash> = items
+            .iter()
+            .map(|(addr, a)| {
+                let mut w = Writer::new();
+                w.fixed(&addr.0).u128(a.balance).u64(a.nonce);
+                hash("account", &w.finish())
+            })
+            .collect();
         let accounts = merkle_root(&leaves);
-        // without NFTs the root is the same as before they existed
-        if self.nfts.is_empty() { return accounts; }
-        let mut w = Writer::new();
-        w.fixed(&accounts).fixed(&self.nfts.root());
-        hash("state", &w.finish())
+        let pair = |domain, a: &Hash, b: &Hash| {
+            let mut w = Writer::new();
+            w.fixed(a).fixed(b);
+            hash(domain, &w.finish())
+        };
+        // without NFTs, and before the first vote, the root is the same as before they existed
+        let assets = if self.nfts.is_empty() { accounts } else { pair("state", &accounts, &self.nfts.root()) };
+        self.gov.root().map_or(assets, |g| pair("state-gov", &assets, &g))
     }
 }
 
@@ -115,7 +167,10 @@ mod tests {
         let (a, b, v) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
         let mut s = State::default();
         s.credit(a.address(), 10 * UNIT).unwrap();
-        let mk = |nonce, amount, fee| Transaction { chain_id: 1, nonce, from: a.public(), to: b.address(), amount, fee, memo: vec![], timestamp_ms: 0, nft: None }.sign(&a);
+        let mk = |nonce, amount, fee| {
+            Transaction { chain_id: 1, nonce, from: a.public(), to: b.address(), amount, fee, memo: vec![], timestamp_ms: 0, nft: None, gov: None }
+                .sign(&a)
+        };
         let root0 = s.root();
         s.apply(&mk(0, 3 * UNIT, 10), 1, 10, v.address()).unwrap();
         assert_eq!(s.get(&a.address()), Account { balance: 7 * UNIT - 10, nonce: 1 });
@@ -123,12 +178,13 @@ mod tests {
         assert_eq!(s.get(&v.address()).balance, 10);
         assert_ne!(s.root(), root0);
         assert_eq!(s.total_supply(), 10 * UNIT); // coins neither appear nor vanish
-        // repeating the same transaction gives a wrong nonce
+                                                 // repeating the same transaction gives a wrong nonce
         assert!(matches!(s.apply(&mk(0, UNIT, 10), 1, 10, v.address()), Err(TxError::BadNonce { .. })));
         assert!(matches!(s.apply(&mk(1, 100 * UNIT, 10), 1, 10, v.address()), Err(TxError::Insufficient { .. })));
         assert!(matches!(s.apply(&mk(1, UNIT, 1), 1, 10, v.address()), Err(TxError::FeeTooLow { .. })));
         assert!(matches!(s.apply(&mk(1, UNIT, 10), 2, 10, v.address()), Err(TxError::WrongChain)));
-        let mut forged = mk(1, UNIT, 10); forged.tx.amount = 2 * UNIT;
+        let mut forged = mk(1, UNIT, 10);
+        forged.tx.amount = 2 * UNIT;
         assert!(matches!(s.apply(&forged, 1, 10, v.address()), Err(TxError::BadSignature)));
         assert!(matches!(s.apply(&mk(1, u128::MAX, 10), 1, 10, v.address()), Err(TxError::Overflow)));
     }

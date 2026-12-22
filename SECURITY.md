@@ -30,7 +30,7 @@ Out of scope: volumetric denial of service, spam, social engineering, attacks on
 | Medium | $300 |
 | Low | $100 |
 
-Rewards are paid in ABM to your `abm1…` address, converted at the price shown on [abiumhub.ru/buy](https://abiumhub.ru/buy) on the day of payment. That price is set by Abium: ABM is not traded on an exchange yet, and its price may change.
+**The amounts are in dollars, but we pay in ABM**, to your `abm1…` address, at the price shown on [abiumhub.ru/buy](https://abiumhub.ru/buy) on the day of payment. Abium sets that price itself. ABM is not traded on an exchange, so nobody else confirms its value, and you may not be able to sell it.
 
 - The first report of a problem that we can reproduce is rewarded. One problem, one reward.
 - We decide the severity by the table above and explain the decision.

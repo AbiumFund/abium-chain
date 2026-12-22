@@ -32,20 +32,37 @@ fn derive(pass: &[u8], salt: &[u8], m: u32, t: u32, p: u32) -> Result<[u8; 32], 
 }
 
 pub fn encrypt(key: &Keypair, pass: &[u8]) -> Result<KeyFile, String> {
-    if pass.len() < 12 { return Err("the key password needs at least 12 characters".into()); }
+    if pass.len() < 12 {
+        return Err("the key password needs at least 12 characters".into());
+    }
     let (m, t, p) = (64 * 1024, 3, 1); // 64 MB of memory make guessing expensive
-    let mut salt = [0u8; 16]; OsRng.fill_bytes(&mut salt);
-    let mut nonce = [0u8; 12]; OsRng.fill_bytes(&mut nonce);
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
     let mut k = derive(pass, &salt, m, t, p)?;
     let mut secret = key.secret();
     let ct = ChaCha20Poly1305::new((&k).into()).encrypt(Nonce::from_slice(&nonce), secret.as_slice()).map_err(|_| "encryption failed".to_string())?;
-    k.zeroize(); secret.zeroize();
-    Ok(KeyFile { version: 1, address: key.address().to_string(), public_key: to_hex(&key.public().0), kdf: "argon2id".into(),
-        m_cost: m, t_cost: t, p_cost: p, salt: to_hex(&salt), nonce: to_hex(&nonce), ciphertext: to_hex(&ct) })
+    k.zeroize();
+    secret.zeroize();
+    Ok(KeyFile {
+        version: 1,
+        address: key.address().to_string(),
+        public_key: to_hex(&key.public().0),
+        kdf: "argon2id".into(),
+        m_cost: m,
+        t_cost: t,
+        p_cost: p,
+        salt: to_hex(&salt),
+        nonce: to_hex(&nonce),
+        ciphertext: to_hex(&ct),
+    })
 }
 
 pub fn decrypt(f: &KeyFile, pass: &[u8]) -> Result<Keypair, String> {
-    if f.version != 1 || f.kdf != "argon2id" { return Err("unknown key file format".into()); }
+    if f.version != 1 || f.kdf != "argon2id" {
+        return Err("unknown key file format".into());
+    }
     let bad = || "damaged key file".to_string();
     let salt = from_hex(&f.salt).ok_or_else(bad)?;
     let nonce = from_hex(&f.nonce).filter(|n| n.len() == 12).ok_or_else(bad)?;
@@ -57,12 +74,16 @@ pub fn decrypt(f: &KeyFile, pass: &[u8]) -> Result<Keypair, String> {
     let secret: [u8; 32] = plain.as_slice().try_into().map_err(|_| bad())?;
     plain.zeroize();
     let kp = Keypair::from_secret(&secret);
-    if kp.address().to_string() != f.address { return Err("the address in the file does not match the key".into()); }
+    if kp.address().to_string() != f.address {
+        return Err("the address in the file does not match the key".into());
+    }
     Ok(kp)
 }
 
 pub fn save(path: &Path, f: &KeyFile) -> Result<(), String> {
-    if path.exists() { return Err(format!("{} already exists, the key will not be overwritten", path.display())); }
+    if path.exists() {
+        return Err(format!("{} already exists, the key will not be overwritten", path.display()));
+    }
     let json = serde_json::to_string_pretty(f).unwrap();
     #[cfg(unix)]
     {
@@ -83,12 +104,15 @@ pub fn load(path: &Path) -> Result<KeyFile, String> {
 
 /// Password: from a file (--pass-file), from the systemd credential abium-chain-keypass, or from ABIUM_CHAIN_PASS_FILE.
 pub fn read_pass(pass_file: Option<&str>) -> Result<Vec<u8>, String> {
-    let path = pass_file.map(String::from)
+    let path = pass_file
+        .map(String::from)
         .or_else(|| std::env::var("CREDENTIALS_DIRECTORY").ok().map(|d| format!("{d}/abium-chain-keypass")).filter(|p| Path::new(p).exists()))
         .or_else(|| std::env::var("ABIUM_CHAIN_PASS_FILE").ok())
         .ok_or("the key password is needed: --pass-file <file>")?;
     let mut s = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    while s.last().is_some_and(|c| *c == b'\n' || *c == b'\r') { s.pop(); }
+    while s.last().is_some_and(|c| *c == b'\n' || *c == b'\r') {
+        s.pop();
+    }
     Ok(s)
 }
 

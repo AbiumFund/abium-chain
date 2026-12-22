@@ -6,6 +6,7 @@ Before opening the code we reviewed the node ourselves. **This is not an indepen
 
 | Severity | Problem | Fix |
 |---|---|---|
+| High | An address with a character of several bytes in the wrong place crashed the node. One request to the public RPC was enough | Found by our randomized tests on 22 December 2026 and fixed on mainnet (0.1.3) and testnet (0.5.0) the same day. The logs show no crash before that |
 | High | A request to `abm_txChart` with 0 days crashed the node. The method was reachable through the public RPC of mainnet | Mainnet was fixed on 22 December 2026. Its logs show no crash before that |
 | Critical | A commit certificate could combine votes from different rounds, which can make two blocks final at one height | All votes of a certificate must come from one round |
 | Critical | A restarted validator forgot what it had signed and could vote twice | A record is written to disk before every signature |
@@ -25,15 +26,18 @@ Problems in consensus and between validators never affected mainnet, which has a
 
 - 1,200 simulated networks of four validators with 20 % message loss, frequent restarts and, in two thirds of them, one dishonest validator: no fork and no halt. With the record of signatures switched off the same simulation does find forks.
 - A real network of five processes that are killed and restarted: `scripts/cluster-test.py`.
+- Randomized tests of everything that reads outside input, about 200 million damaged transactions, blocks, messages and requests: `cargo test --release fuzz`. They run in CI for a minute on every change.
+- Load: 12 clients with the most expensive requests at once, about 10,000 answers per second, do not delay blocks (`scripts/rpc-load-test.py`).
 - About 115,000 random RPC requests and 113,000 broken connections to the port of the validators during block production: no crash, no slowdown.
 
 ## Known limitations
 
-- The set of validators is fixed in genesis. Changing it requires a new genesis.
+- Validators are added and removed by votes of more than 2/3 of them. As long as one party holds that many votes, it decides alone: today that is the Abium team, on mainnet and on the testnet.
 - There is no penalty for a dishonest validator yet. Its contradicting votes are ignored, not punished.
 - Accounts and indexes are kept in memory, and the state root is computed from all accounts for every block. This suits a small network and will need work as it grows.
 - Traffic between validators is not encrypted. An observer learns who talks to whom.
-- RPC requests and block production share one lock, so a public RPC should run on a full node and not on a validator.
+- RPC requests read the chain side by side, and a new block goes before waiting requests. Listing NFTs by owner still visits every copy. A public RPC belongs on a full node and not on a validator. On mainnet the validator itself still answers requests; the move is prepared.
+- A panic stops the process on purpose: a state that may be half changed is not used any further. The service manager restarts the node, which verifies every block again.
 - Addresses have 160 bits. Finding two keys with one address takes about 2⁸⁰ operations; taking over an existing address takes 2¹⁶⁰.
 - Votes for "no block" are not bound to a network, so a validator key must not be used on two networks.
 - `crypto::pq` (ML-DSA-65) is an experiment. Transfers are not protected against quantum computers.

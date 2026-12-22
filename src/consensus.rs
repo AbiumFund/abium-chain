@@ -120,11 +120,7 @@ fn vote_hash(kind: Kind, height: u64, round: u32, block: Option<Hash>) -> Hash {
 
 fn proposal_hash(height: u64, round: u32, pol_round: Option<u32>, block: &Hash) -> Hash {
     let mut w = Writer::new();
-    w.u64(height)
-        .u32(round)
-        .u8(pol_round.is_some() as u8)
-        .u32(pol_round.unwrap_or(0))
-        .fixed(block);
+    w.u64(height).u32(round).u8(pol_round.is_some() as u8).u32(pol_round.unwrap_or(0)).fixed(block);
     hash("proposal", &w.finish())
 }
 
@@ -211,6 +207,8 @@ pub fn msg_height(m: &Msg) -> u64 {
 
 pub struct Engine {
     key: Keypair,
+    /// Our key belongs to the validators of this height. Otherwise we listen and check, but never sign.
+    member: bool,
     pub height: u64,
     pub round: u32,
     pub step: Step,
@@ -232,6 +230,7 @@ impl Engine {
     pub fn new(key: Keypair, guard: SignGuard) -> Self {
         Engine {
             key,
+            member: false,
             guard,
             height: 0,
             round: 0,
@@ -251,6 +250,7 @@ impl Engine {
     /// Starts the height after the last final block of the chain.
     pub fn start_height(&mut self, chain: &Chain, now_ms: u64) -> Vec<Action> {
         self.height = chain.height() + 1;
+        self.member = chain.validators().contains(&self.key.public());
         // after a restart: continue from the last signed round and keep the lock
         let (round, locked) = self.guard.resume(self.height);
         self.proposals.clear();
@@ -315,13 +315,16 @@ impl Engine {
         }
         let key = match &msg {
             Msg::Vote(v) if v.round <= EARLY_VOTE_ROUNDS && chain.validators().contains(&v.voter) => (h, v.round, v.kind.tag(), v.voter.0),
-            Msg::Proposal(p) if p.round <= EARLY_PROPOSAL_ROUNDS && p.proposer == chain.proposer_for_round(h, p.round) => (h, p.round, 0, p.proposer.0),
+            Msg::Proposal(p) if p.round <= EARLY_PROPOSAL_ROUNDS && p.proposer == chain.proposer_for_round(h, p.round) => {
+                (h, p.round, 0, p.proposer.0)
+            }
             _ => return,
         };
-        let genuine = !self.early.contains_key(&key) && match &msg {
-            Msg::Vote(v) => v.verify(),
-            Msg::Proposal(p) => p.verify(),
-        };
+        let genuine = !self.early.contains_key(&key)
+            && match &msg {
+                Msg::Vote(v) => v.verify(),
+                Msg::Proposal(p) => p.verify(),
+            };
         if genuine {
             self.early.insert(key, msg);
         }
@@ -424,7 +427,7 @@ impl Engine {
             return;
         }
         let stage = if kind == Kind::Prevote { PREVOTE } else { PRECOMMIT };
-        if self.guard.allow(self.height, self.round, stage, self.locked) {
+        if self.member && self.guard.allow(self.height, self.round, stage, self.locked) {
             let v = sign_vote(&self.key, kind, self.height, self.round, block);
             self.votes.entry((self.round, kind)).or_default().insert((v.voter.0, v.block), v.clone());
             out.push(Action::Broadcast(Msg::Vote(v)));
@@ -454,9 +457,7 @@ impl Engine {
     }
 
     fn count(&self, round: u32, kind: Kind, block: Option<Hash>) -> usize {
-        self.votes
-            .get(&(round, kind))
-            .map_or(0, |m| m.values().filter(|v| v.block == block).count())
+        self.votes.get(&(round, kind)).map_or(0, |m| m.values().filter(|v| v.block == block).count())
     }
 
     #[cfg(test)]
@@ -473,9 +474,7 @@ impl Engine {
                 *by.entry(x).or_default() += 1;
             }
         }
-        by.into_iter()
-            .find(|(x, n)| *n >= q && self.blocks.contains_key(x))
-            .map(|(x, _)| x)
+        by.into_iter().find(|(x, n)| *n >= q && self.blocks.contains_key(x)).map(|(x, _)| x)
     }
 
     /// A block with a quorum of precommits in any round is final. The block itself is needed: without it we wait.
@@ -496,10 +495,7 @@ impl Engine {
                 }
                 if let Some(block) = self.blocks.get(&x) {
                     let mut b = block.clone();
-                    b.commit = vs
-                        .iter()
-                        .map(|v| CommitSig { voter: v.voter, round: *round, sig: v.sig })
-                        .collect();
+                    b.commit = vs.iter().map(|v| CommitSig { voter: v.voter, round: *round, sig: v.sig }).collect();
                     return Some(b);
                 }
             }
@@ -547,10 +543,10 @@ impl Engine {
             if self.step == Step::Propose {
                 if let Some((x, pol)) = self.proposals.get(&self.round).map(|p| (p.block.hash(), p.pol_round)) {
                     let vote: Option<Option<Hash>> = match pol {
-                        None => Some(if self.locked.map_or(true, |(_, l)| l == x) { Some(x) } else { None }),
+                        None => Some(if self.locked.is_none_or(|(_, l)| l == x) { Some(x) } else { None }),
                         Some(vr) if vr < self.round => {
                             if self.count(vr, Kind::Prevote, Some(x)) >= q {
-                                let ok = self.locked.map_or(true, |(lr, l)| lr <= vr || l == x);
+                                let ok = self.locked.is_none_or(|(lr, l)| lr <= vr || l == x);
                                 Some(if ok { Some(x) } else { None })
                             } else {
                                 None // no quorum of prevotes from that round yet: wait
@@ -673,9 +669,9 @@ impl Msg {
 mod tests {
     use super::*;
     use crate::chain::{Alloc, Genesis};
-    use crate::types::Header;
     use crate::codec::to_hex;
     use crate::crypto::Address;
+    use crate::types::Header;
     use crate::types::{parse_abm, SignedTx, Transaction, UNIT};
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -697,6 +693,8 @@ mod tests {
             min_fee: "0.0001".into(),
             validators: validators.iter().map(|p| to_hex(&p.0)).collect(),
             alloc: vec![Alloc { address: rich.to_string(), balance: "1000000".into() }],
+            governance_delay_ms: None,
+            block_version: crate::types::BLOCK_VERSION,
         }
     }
 
@@ -722,6 +720,7 @@ mod tests {
             memo: vec![],
             timestamp_ms: 0,
             nft: None,
+            gov: None,
         }
         .sign(from)
     }
@@ -744,7 +743,10 @@ mod tests {
     impl Net {
         fn new(name: &str, keys: Vec<Keypair>, rich: &Address) -> Self {
             let pubs: Vec<PublicKey> = keys.iter().map(|k| k.public()).collect();
-            let g = genesis(&pubs, rich);
+            Self::with_genesis(name, keys, genesis(&pubs, rich))
+        }
+
+        fn with_genesis(name: &str, keys: Vec<Keypair>, g: Genesis) -> Self {
             let nodes = keys
                 .into_iter()
                 .enumerate()
@@ -803,7 +805,7 @@ mod tests {
                 }
                 if let Some((i, m)) = self.msgs.pop_front() {
                     steps += 1;
-                    if !self.nodes[i].up || self.drop_msg.map_or(false, |f| f(&m)) {
+                    if !self.nodes[i].up || self.drop_msg.is_some_and(|f| f(&m)) {
                         continue;
                     }
                     let n = &mut self.nodes[i];
@@ -869,6 +871,90 @@ mod tests {
         assert_eq!(net.nodes[3].chain.height(), 0);
     }
 
+    fn vote_on_chain(net: &mut Net, by: &Keypair, key: PublicKey, add: bool) {
+        let nonce = net.nodes[0].chain.mempool.pending_nonce(&by.address(), &net.nodes[0].chain.state);
+        let t = Transaction {
+            chain_id: 7177,
+            nonce,
+            from: by.public(),
+            to: by.address(),
+            amount: 0,
+            fee: parse_abm("0.0001").unwrap(),
+            memo: vec![],
+            timestamp_ms: 0,
+            nft: None,
+            gov: Some(crate::gov::GovOp { key, add, withdraw: false }),
+        }
+        .sign(by);
+        net.submit_all(t);
+    }
+
+    /// Four validators vote a fifth in, it takes part, and then they vote one of the first four out.
+    #[test]
+    fn validators_replace_one_of_them_without_an_administrator() {
+        let all = keys(5);
+        let copies: Vec<Keypair> = all.iter().map(|k| k.duplicate()).collect();
+        let alice = Keypair::generate();
+        let mut g = genesis(&all[..4].iter().map(|k| k.public()).collect::<Vec<_>>(), &alice.address());
+        for k in &all {
+            g.alloc.push(Alloc { address: k.address().to_string(), balance: "1".into() });
+        }
+        g.governance_delay_ms = Some(3); // the simulation adds a millisecond per block
+        let mut net = Net::with_genesis("governance", copies, g.clone());
+        let (new, old) = (all[4].public(), all[0].public());
+        for k in &all[..3] {
+            vote_on_chain(&mut net, k, new, true);
+        }
+        net.start();
+        net.run(1, 100_000);
+        assert_eq!(net.nodes[0].chain.validators().len(), 4, "the change did not wait");
+        net.run(10, 600_000);
+        assert!(net.heights().iter().all(|&h| h >= 10), "heights {:?}", net.heights());
+        for n in &net.nodes {
+            assert_eq!(n.chain.validators().last(), Some(&new));
+        }
+        // the newcomer signs and proposes
+        let (seen, made) = (1..=10)
+            .filter_map(|h| net.nodes[1].chain.block(h))
+            .fold((false, false), |(s, m), b| (s || b.commit.iter().any(|c| c.voter == new), m || b.header.proposer == new));
+        assert!(seen && made, "the new validator does not take part: signed {seen}, proposed {made}");
+
+        for k in &all[1..5] {
+            vote_on_chain(&mut net, k, old, false);
+        }
+        net.run(20, 2_000_000);
+        assert!(net.heights().iter().all(|&h| h >= 20), "heights {:?}", net.heights());
+        let last = net.nodes[1].chain.block(20).unwrap();
+        for n in &net.nodes {
+            assert_eq!(n.chain.validators().len(), 4);
+            assert!(!n.chain.validators().contains(&old));
+            assert_eq!(n.chain.block(20).unwrap().hash(), last.hash());
+        }
+        assert!(last.commit.iter().all(|c| c.voter != old), "a removed validator still signs");
+        // a node that reads the blocks from disk arrives at the same validators and the same state
+        let (set, root) = (net.nodes[2].chain.validators().to_vec(), net.nodes[2].chain.state.root());
+        let copy = tmp("governance-replay");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(net.nodes[2].dir.join("blocks.dat"), copy.join("blocks.dat")).unwrap();
+        let again = Chain::open(&copy, g).unwrap();
+        assert_eq!((again.validators().to_vec(), again.state.root()), (set, root));
+        std::fs::remove_dir_all(copy).unwrap();
+    }
+
+    /// A network can start with one validator that votes, and grow.
+    #[test]
+    fn one_validator_reaches_agreement_with_itself() {
+        let alice = Keypair::generate();
+        let mut net = Net::new("solo", keys(1), &alice.address());
+        let n = &mut net.nodes[0];
+        for h in 1..=3 {
+            let acts = n.engine.start_height(&n.chain, NOW);
+            let block = acts.into_iter().find_map(|a| if let Action::Decide(b) = a { Some(b) } else { None }).expect("no decision");
+            n.chain.connect(&block, true).unwrap();
+            assert_eq!(n.chain.height(), h);
+        }
+    }
+
     #[test]
     fn two_silent_validators_halt_without_forking() {
         let alice = Keypair::generate();
@@ -902,18 +988,28 @@ mod tests {
     fn messages_roundtrip_and_keep_signatures() {
         let k = Keypair::generate();
         let v = sign_vote(&k, Kind::Precommit, 7, 2, Some([9; 32]));
-        match Msg::decode(&Msg::Vote(v).encode()).ok().expect("decode a vote") {
+        match Msg::decode(&Msg::Vote(v).encode()).expect("decode a vote") {
             Msg::Vote(b) => assert!(b.verify() && b.round == 2 && b.block == Some([9; 32])),
             _ => panic!("wrong message kind"),
         }
         let blk = Block {
-            header: Header { chain_id: 1, height: 7, prev: [0; 32], timestamp_ms: 5, tx_root: [0; 32], state_root: [0; 32], tx_count: 0, proposer: k.public() },
+            header: Header {
+                version: crate::types::BLOCK_VERSION,
+                chain_id: 1,
+                height: 7,
+                prev: [0; 32],
+                timestamp_ms: 5,
+                tx_root: [0; 32],
+                state_root: [0; 32],
+                tx_count: 0,
+                proposer: k.public(),
+            },
             sig: [0; 64],
             txs: vec![],
             commit: vec![],
         };
         let p = Proposal::new(&k, 7, 2, Some(1), blk);
-        match Msg::decode(&Msg::Proposal(p).encode()).ok().expect("decode a proposal") {
+        match Msg::decode(&Msg::Proposal(p).encode()).expect("decode a proposal") {
             Msg::Proposal(b) => assert!(b.verify() && b.pol_round == Some(1) && b.block.header.height == 7),
             _ => panic!("wrong message kind"),
         }
@@ -1019,7 +1115,9 @@ mod tests {
         let dir = tmp("early");
         let chain = Chain::open(&dir, genesis(&pubs, &Keypair::generate().address())).unwrap();
         let mut e = Engine::new(ks[0].duplicate(), SignGuard::memory());
-        let send = |e: &mut Engine, k: &Keypair, h, r| { e.handle(&chain, NOW, Msg::Vote(sign_vote(k, Kind::Prevote, h, r, None))); };
+        let send = |e: &mut Engine, k: &Keypair, h, r| {
+            e.handle(&chain, NOW, Msg::Vote(sign_vote(k, Kind::Prevote, h, r, None)));
+        };
         for h in 1..200 {
             for r in 0..50 {
                 send(&mut e, &ks[1], h, r);
@@ -1078,12 +1176,28 @@ mod tests {
             let pubs: Vec<PublicKey> = ks.iter().map(|k| k.public()).collect();
             let g = genesis(&pubs, &Keypair::generate().address());
             let evil_key = ks[evil.unwrap_or(0)].duplicate();
-            let nodes = ks.into_iter().map(|k| {
-                let dir = tmp("sim");
-                Node { chain: Chain::open(&dir, g.clone()).unwrap(), engine: Engine::new(k, SignGuard::memory()), up: true, dir }
-            }).collect();
-            Sim { rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), now: NOW, seq: 0, queue: Default::default(), nodes, life: vec![0; 4], evil, evil_key,
-                seen: HashMap::new(), attacked: HashSet::new(), ledger: vec![], keep_guard, fork: false }
+            let nodes = ks
+                .into_iter()
+                .map(|k| {
+                    let dir = tmp("sim");
+                    Node { chain: Chain::open(&dir, g.clone()).unwrap(), engine: Engine::new(k, SignGuard::memory()), up: true, dir }
+                })
+                .collect();
+            Sim {
+                rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+                now: NOW,
+                seq: 0,
+                queue: Default::default(),
+                nodes,
+                life: vec![0; 4],
+                evil,
+                evil_key,
+                seen: HashMap::new(),
+                attacked: HashSet::new(),
+                ledger: vec![],
+                keep_guard,
+                fork: false,
+            }
         }
 
         fn at(&mut self, delay: u64, e: Ev) {
@@ -1102,11 +1216,16 @@ mod tests {
             for a in acts {
                 match a {
                     Action::Broadcast(m) => (0..4).filter(|j| *j != i).for_each(|j| self.post(j, m.clone())),
-                    Action::Timeout { height, step, round } => self.at(1000 + 500 * (round as u64).min(58), Ev::Timer(i, self.life[i], height, step, round)),
+                    Action::Timeout { height, step, round } => {
+                        self.at(1000 + 500 * (round as u64).min(58), Ev::Timer(i, self.life[i], height, step, round))
+                    }
                     Action::Decide(b) => {
                         let h = b.header.height as usize;
                         match self.ledger.get(h - 1) {
-                            Some(x) if x.hash() != b.hash() => { self.fork = true; return; }
+                            Some(x) if x.hash() != b.hash() => {
+                                self.fork = true;
+                                return;
+                            }
                             Some(_) => {}
                             None => self.ledger.push(b.clone()),
                         }
@@ -1125,7 +1244,10 @@ mod tests {
 
         /// Votes for different blocks towards different validators, and two blocks at once when it is its turn to propose.
         fn attack(&mut self, m: &Msg) {
-            let (h, r) = match m { Msg::Proposal(p) => (p.height, p.round), Msg::Vote(v) => (v.height, v.round) };
+            let (h, r) = match m {
+                Msg::Proposal(p) => (p.height, p.round),
+                Msg::Vote(v) => (v.height, v.round),
+            };
             let e = self.evil.unwrap();
             while self.nodes[e].chain.height() + 1 < h && self.nodes[e].chain.height() < self.ledger.len() as u64 {
                 let b = self.ledger[self.nodes[e].chain.height() as usize].clone();
@@ -1133,9 +1255,14 @@ mod tests {
             }
             if let Msg::Proposal(p) = m {
                 let s = self.seen.entry(h).or_default();
-                if !s.contains(&p.block.hash()) { s.push(p.block.hash()); }
+                if !s.contains(&p.block.hash()) {
+                    s.push(p.block.hash());
+                }
             }
-            if self.nodes[e].chain.height() + 1 == h && self.attacked.insert((h, r)) && self.nodes[e].chain.proposer_for_round(h, r) == self.evil_key.public() {
+            if self.nodes[e].chain.height() + 1 == h
+                && self.attacked.insert((h, r))
+                && self.nodes[e].chain.proposer_for_round(h, r) == self.evil_key.public()
+            {
                 for half in 0..2u64 {
                     let b = self.nodes[e].chain.build_block(&self.evil_key, self.now + half);
                     self.seen.entry(h).or_default().push(b.hash());
@@ -1199,10 +1326,14 @@ mod tests {
                         self.life[i] += 1;
                         self.start(i);
                         let next = 500 + self.rng.next(12_000);
-                        if t + next < NOW + UNSTABLE_MS { self.at(next, Ev::Restart(i)); }
+                        if t + next < NOW + UNSTABLE_MS {
+                            self.at(next, Ev::Restart(i));
+                        }
                     }
                 }
-                if self.fork { return None; }
+                if self.fork {
+                    return None;
+                }
             }
             Some(self.now - NOW)
         }

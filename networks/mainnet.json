@@ -1,0 +1,20 @@
+{
+  "chain_id": 7177,
+  "name": "Abium",
+  "symbol": "ABM",
+  "timestamp_ms": 1797796523493,
+  "block_time_ms": 1000,
+  "empty_block_ms": 30000,
+  "max_block_txs": 10000,
+  "min_fee": "0.0001",
+  "validators": [
+    "bac777292bd1ee6ae4d15f357ed35c36a8605462316e07a039639b5c6129c61a"
+  ],
+  "alloc": [
+    {
+      "address": "abm1glumkc6tk6lmn8t653j22ktfsytfctzctwm4yp",
+      "balance": "21000000"
+    }
+  ],
+  "block_version": 1
+}

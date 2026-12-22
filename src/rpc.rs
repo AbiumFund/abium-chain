@@ -3,18 +3,33 @@
 
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
-use crate::crypto::{Address, Hash};
-use crate::nft::{Copy, Edition, Item, NftOp};
+use crate::crypto::{Address, Hash, PublicKey};
+use crate::nft::{Copy, Edition, Item, Items, NftOp};
+use crate::state::TxError;
 use crate::types::{fmt_abm, Block, SignedTx};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub type Shared = Arc<Mutex<Chain>>;
+/// The chain. Requests read it side by side; a new block or transaction needs it alone for a moment and goes first.
+pub type Shared = Arc<RwLock<Chain>>;
+
+/// A panic while the chain was being changed may have left it half changed. Nothing it says can be trusted then, so the
+/// process stops: the next start checks every block on disk again.
+fn broken() -> ! {
+    eprintln!("abium: a thread failed while changing the chain; stopping, a restart verifies everything from disk");
+    std::process::exit(1)
+}
+pub fn read(c: &Shared) -> RwLockReadGuard<'_, Chain> {
+    c.read().unwrap_or_else(|_| broken())
+}
+pub fn write(c: &Shared) -> RwLockWriteGuard<'_, Chain> {
+    c.write().unwrap_or_else(|_| broken())
+}
 
 const MAX_BODY: usize = 512 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
@@ -24,11 +39,15 @@ const REQUEST_TIME: Duration = Duration::from_secs(15);
 
 static STARTED: OnceLock<u64> = OnceLock::new();
 
-pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 }
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+}
 
 struct RpcErr(i64, String);
 type R = Result<Value, RpcErr>;
-fn invalid(msg: impl Into<String>) -> RpcErr { RpcErr(-32602, msg.into()) }
+fn invalid(msg: impl Into<String>) -> RpcErr {
+    RpcErr(-32602, msg.into())
+}
 
 fn hash_param(v: &Value) -> Result<Hash, RpcErr> {
     v.as_str().and_then(from_hex).and_then(|b| b.try_into().ok()).ok_or_else(|| invalid("expected a hash: 64 hex characters"))
@@ -36,20 +55,38 @@ fn hash_param(v: &Value) -> Result<Hash, RpcErr> {
 fn addr_param(v: &Value) -> Result<Address, RpcErr> {
     Address::parse(v.as_str().ok_or_else(|| invalid("expected an abm1… address"))?).map_err(invalid)
 }
-fn num_param(v: Option<&Value>, def: u64, max: u64) -> u64 { v.and_then(|x| x.as_u64()).unwrap_or(def).min(max) }
+fn num_param(v: Option<&Value>, def: u64, max: u64) -> u64 {
+    v.and_then(|x| x.as_u64()).unwrap_or(def).min(max)
+}
 
 fn nft_json(id: &Hash, i: &Item) -> Value {
     json!({ "id": to_hex(id), "name": i.name, "content": to_hex(&i.content), "creator": i.creator.to_string(), "owner": i.owner.to_string(),
         "price": i.price.to_string(), "priceAbm": fmt_abm(i.price), "forSale": i.price > 0 })
 }
 /// An edition as a whole. While new copies are left, its price is the price of the next one.
-fn edition_json(id: &Hash, e: &Edition) -> Value {
+fn edition_json(id: &Hash, e: &Edition, all: &Items) -> Value {
     json!({ "id": to_hex(id), "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": e.creator.to_string(),
-        "price": e.price.to_string(), "priceAbm": fmt_abm(e.price), "forSale": e.price > 0 && e.sold() < e.supply, "supply": e.supply, "sold": e.sold() })
+        "price": e.price.to_string(), "priceAbm": fmt_abm(e.price), "forSale": e.price > 0 && e.sold() < e.supply, "supply": e.supply, "sold": e.sold(),
+        // a sealed creator can never change the price, give copies away or issue anything else
+        "sealed": all.is_sealed(&e.creator) })
 }
 fn copy_json(id: &Hash, e: &Edition, serial: u32, c: &Copy) -> Value {
     json!({ "id": to_hex(id), "serial": serial, "supply": e.supply, "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": c.owner.to_string(),
         "price": c.price.to_string(), "priceAbm": fmt_abm(c.price), "forSale": c.price > 0 })
+}
+/// The validators, and every change of the set that is being voted on.
+fn validators_json(c: &Chain) -> Value {
+    let g = c.state.governance();
+    let who = |k: &PublicKey| json!({ "key": to_hex(&k.0), "address": k.address().to_string() });
+    json!({
+        "validators": g.validators().iter().map(who).collect::<Vec<_>>(), "needed": g.needed(), "delayMs": g.delay_ms(),
+        "proposals": g.proposals().map(|(k, add, p)| json!({
+            "action": if add { "add" } else { "remove" }, "key": to_hex(&k.0), "address": k.address().to_string(),
+            "votes": p.votes.iter().map(|v| PublicKey(*v).address().to_string()).collect::<Vec<_>>(), "opened": p.opened,
+            // null: no majority yet
+            "effectiveAt": p.at,
+        })).collect::<Vec<_>>(),
+    })
 }
 /// One page of a list: at most `limit` after skipping `offset`, and how many there are.
 fn page<T>(p: &[Value], all: Vec<T>, show: impl Fn(&T) -> Value) -> Value {
@@ -59,16 +96,22 @@ fn page<T>(p: &[Value], all: Vec<T>, show: impl Fn(&T) -> Value) -> Value {
 fn op_json(t: &SignedTx, c: &Chain) -> Value {
     let Some(op) = &t.tx.nft else { return Value::Null };
     let id = op.id(&t.tx.sender());
-    let name = match op { NftOp::Mint { name, .. } | NftOp::Edition { name, .. } => Some(name.as_str()), _ => c.state.nfts().name(&id) };
+    let name = match op {
+        NftOp::Mint { name, .. } | NftOp::Edition { name, .. } => Some(name.as_str()),
+        _ => c.state.nfts().name(&id),
+    };
     let price = match op {
         NftOp::Mint { price, .. } | NftOp::Edition { price, .. } | NftOp::List { price, .. } | NftOp::ListCopy { price, .. } => *price,
         NftOp::Buy { .. } | NftOp::BuyCopy { .. } => t.tx.amount,
-        NftOp::Give { .. } | NftOp::GiveCopy { .. } => 0,
+        NftOp::Give { .. } | NftOp::GiveCopy { .. } | NftOp::Seal => 0,
     };
     // a new copy gets its number in the block, until then there is none
     let serial = c.copy_of(&t.id()).or(op.serial().filter(|n| *n > 0));
-    let supply = match op { NftOp::Edition { supply, .. } => Some(*supply), _ => c.state.nfts().edition(&id).map(|e| e.supply) };
-    json!({ "action": op.kind(), "id": to_hex(&id), "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
+    let supply = match op {
+        NftOp::Edition { supply, .. } => Some(*supply),
+        _ => c.state.nfts().edition(&id).map(|e| e.supply),
+    };
+    json!({ "action": op.kind(), "id": if *op == NftOp::Seal { Value::Null } else { json!(to_hex(&id)) }, "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
 }
 
 pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
@@ -76,6 +119,7 @@ pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
         "id": to_hex(&t.id()), "from": t.tx.sender().to_string(), "to": t.tx.to.to_string(),
         "amount": t.tx.amount.to_string(), "amountAbm": fmt_abm(t.tx.amount), "fee": t.tx.fee.to_string(), "feeAbm": fmt_abm(t.tx.fee),
         "nonce": t.tx.nonce, "memo": String::from_utf8_lossy(&t.tx.memo), "timestamp": t.tx.timestamp_ms, "nft": op_json(t, c),
+        "governance": t.tx.gov.map(|g| json!({ "action": g.kind(), "key": to_hex(&g.key.0), "address": g.key.address().to_string() })),
         "status": if loc.is_some() { "confirmed" } else { "pending" },
         "block": loc.map(|l| l.height), "index": loc.map(|l| l.index),
         "blockTime": loc.and_then(|l| c.meta(l.height)).map(|m| m.timestamp_ms),
@@ -96,8 +140,7 @@ fn block_json(b: &Block, full: bool, c: &Chain) -> Value {
 
 /// Load over the last minute in percent of the target.
 fn load_pct(c: &Chain) -> f64 {
-    let since = now_ms().saturating_sub(60_000);
-    let txs: u64 = (0..=c.height()).rev().map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= since)).map(|m| m.tx_count as u64).sum();
+    let txs = c.txs_between(c.first_since(now_ms().saturating_sub(60_000)), c.height() + 1);
     let target = crate::fee::TARGET_TXS as f64 * 60_000.0 / c.genesis.block_time_ms.max(1) as f64;
     (txs as f64 / target * 1000.0).round() / 10.0
 }
@@ -110,22 +153,22 @@ fn status(c: &Chain) -> Value {
     let (avg, tps) = match (c.meta(from), h > from) {
         (Some(m0), true) => {
             let span = head.timestamp_ms.saturating_sub(m0.timestamp_ms).max(1) as f64 / 1000.0;
-            let txs: u64 = (from + 1..=h).filter_map(|i| c.meta(i)).map(|m| m.tx_count as u64).sum();
+            let txs = c.txs_between(from + 1, h + 1);
             (span / (h - from) as f64, txs as f64 / span)
         }
         _ => (0.0, 0.0),
     };
     let day = now_ms().saturating_sub(86_400_000);
-    let txs24h: u64 = (0..=h).rev().map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= day)).map(|m| m.tx_count as u64).sum();
+    let txs24h = c.txs_between(c.first_since(day), h + 1);
     json!({
         "chainId": c.genesis.chain_id, "name": c.genesis.name, "symbol": c.genesis.symbol,
         "height": h, "headHash": to_hex(&head.hash), "headTimestamp": head.timestamp_ms,
         "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
-        "accounts": c.state.accounts(), "nfts": c.state.nfts().len(), "nftCopies": c.state.nfts().editions().map(|(_, e)| e.sold() as u64).sum::<u64>(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
+        "accounts": c.state.accounts(), "nfts": c.state.nfts().len(), "nftCopies": c.state.nfts().editions().map(|(_, e)| e.sold() as u64).sum::<u64>(), "supply": c.supply.to_string(), "supplyAbm": fmt_abm(c.supply),
         "minFee": c.suggested_fee().to_string(), "minFeeAbm": fmt_abm(c.suggested_fee()),
         // the fee depends on load: now / network floor / how many times above the floor / last minute's load in % of the target
         "nextFeeAbm": fmt_abm(c.next_fee()), "floorFeeAbm": fmt_abm(c.min_fee), "feeRatio": c.next_fee() as f64 / c.min_fee.max(1) as f64,
-        "loadPct": load_pct(c), "targetTps": crate::fee::TARGET_TXS as f64 * 1000.0 / c.genesis.block_time_ms.max(1) as f64, "consensus": "BFT, more than 2/3 of validators",
+        "loadPct": load_pct(c), "targetTps": crate::fee::TARGET_TXS as f64 * 1000.0 / c.genesis.block_time_ms.max(1) as f64, "consensus": if c.validators().len() == 1 { "Proof of Authority" } else { "BFT, more than 2/3 of validators" },
         "validators": c.validators().iter().map(|v| v.address().to_string()).collect::<Vec<_>>(),
         "engine": concat!("abium-chain/", env!("CARGO_PKG_VERSION")),
         "genesisHash": c.meta(0).map(|m| to_hex(&m.hash)), "startedAt": STARTED.get().copied(),
@@ -133,8 +176,22 @@ fn status(c: &Chain) -> Value {
     })
 }
 
+/// The only request that changes something. Decoding and the signature come before the lock, so that junk holds up nobody.
+fn send_tx(chain: &Shared, p: &[Value]) -> R {
+    let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("expected a signed transaction in hex"))?;
+    let t = SignedTx::decode(&raw).map_err(|e| invalid(e.to_string()))?;
+    if !t.verify_signature() {
+        return Err(RpcErr(-32000, TxError::BadSignature.to_string()));
+    }
+    let id = write(chain).submit_verified(t).map_err(|e| RpcErr(-32000, e.to_string()))?;
+    Ok(json!(to_hex(&id)))
+}
+
 fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
-    let mut c = chain.lock().unwrap();
+    if method == "abm_sendTx" {
+        return send_tx(chain, p);
+    }
+    let c = read(chain);
     match method {
         "abm_status" => Ok(status(&c)),
         // min_fee here is the fee that passes right now: wallets read it from this field
@@ -148,10 +205,13 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         "abm_feeHistory" => {
             let n = num_param(p.first(), 60, 500);
             let h = c.height();
-            Ok(json!((h.saturating_sub(n.saturating_sub(1))..=h).filter_map(|i| c.meta(i).map(|m| json!({
-                "height": i, "timestamp": m.timestamp_ms, "txCount": m.tx_count, "feeAbm": fmt_abm(m.fee) }))).collect::<Vec<_>>()))
+            Ok(json!((h.saturating_sub(n.saturating_sub(1))..=h)
+                .filter_map(|i| c.meta(i).map(|m| json!({
+                "height": i, "timestamp": m.timestamp_ms, "txCount": m.tx_count, "feeAbm": fmt_abm(m.fee) })))
+                .collect::<Vec<_>>()))
         }
         "abm_height" => Ok(json!(c.height())),
+        "abm_validators" => Ok(validators_json(&c)),
         "abm_getBlock" => {
             let full = p.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
             let b = match p.first() {
@@ -165,27 +225,16 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         "abm_recentBlocks" => {
             let n = num_param(p.first(), 10, 100);
             let h = c.height();
-            Ok(json!((0..n).filter_map(|i| h.checked_sub(i)).filter_map(|i| c.meta(i).map(|m| json!({
+            Ok(json!((0..n)
+                .filter_map(|i| h.checked_sub(i))
+                .filter_map(|i| c.meta(i).map(|m| json!({
                 "height": i, "hash": to_hex(&m.hash), "timestamp": m.timestamp_ms, "txCount": m.tx_count,
-                "proposer": if i == 0 { Value::Null } else { json!(m.proposer.address().to_string()) } }))).collect::<Vec<_>>()))
+                "proposer": if i == 0 { Value::Null } else { json!(m.proposer.address().to_string()) } })))
+                .collect::<Vec<_>>()))
         }
         "abm_recentTxs" => {
             let n = num_param(p.first(), 10, 100) as usize;
-            let mut out = Vec::new();
-            let mut h = c.height();
-            while out.len() < n {
-                if c.meta(h).is_some_and(|m| m.tx_count > 0) {
-                    if let Some(b) = c.block(h) {
-                        for (i, t) in b.txs.iter().enumerate().rev() {
-                            if out.len() >= n { break; }
-                            out.push(tx_json(t, Some(TxLoc { height: h, index: i as u32 }), &c));
-                        }
-                    }
-                }
-                if h == 0 { break; }
-                h -= 1;
-            }
-            Ok(json!(out))
+            Ok(json!(c.recent_txs(n).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
         }
         "abm_getTx" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("expected a transaction id"))?)?;
@@ -209,20 +258,14 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
             let days = num_param(p.first(), 7, 90).max(1);
             let today = now_ms() / 86_400_000;
             let from = today.saturating_sub(days - 1);
-            let mut buckets = vec![(0u64, 0u64); days as usize];
-            let mut h = c.height();
-            loop {
-                let Some(m) = c.meta(h) else { break };
-                let d = m.timestamp_ms / 86_400_000;
-                if d < from { break; }
-                if d <= today && h > 0 { let b = &mut buckets[(d - from) as usize]; b.0 += m.tx_count as u64; b.1 += 1; }
-                if h == 0 { break; }
-                h -= 1;
-            }
-            Ok(json!(buckets.iter().enumerate().map(|(i, (txs, blocks))| {
-                let day = from + i as u64;
-                json!({ "day": civil(day), "txs": txs, "blocks": blocks })
-            }).collect::<Vec<_>>()))
+            // block 0 is not counted
+            let start = |day: u64| c.first_since(day * 86_400_000).max(1);
+            Ok(json!((from..=today)
+                .map(|day| {
+                    let (a, b) = (start(day), start(day + 1));
+                    json!({ "day": civil(day), "txs": c.txs_between(a, b), "blocks": b.saturating_sub(a) })
+                })
+                .collect::<Vec<_>>()))
         }
         // Encoded blocks with validator certificates, for full nodes: at most 100 blocks and about 1 MB per call
         "abm_getRawBlocks" => {
@@ -234,7 +277,7 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
             let id = hash_param(p.first().ok_or_else(|| invalid("expected an NFT id"))?)?;
             let (n, all) = (num_param(p.get(1), 0, u32::MAX as u64) as u32, c.state.nfts());
             Ok(match (all.edition(&id), n) {
-                (Some(e), 0) => edition_json(&id, e),
+                (Some(e), 0) => edition_json(&id, e, all),
                 (Some(e), n) => e.copy(n).map_or(Value::Null, |k| copy_json(&id, e, n, k)),
                 (None, _) => all.get(&id).map_or(Value::Null, |i| nft_json(&id, i)),
             })
@@ -249,26 +292,36 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         }
         "abm_nftsByOwner" | "abm_nftsByCreator" => {
             let a = addr_param(p.first().ok_or_else(|| invalid("expected an address"))?)?;
-            enum Row<'a> { Single(&'a Hash, &'a Item), Whole(&'a Hash, &'a Edition), One(&'a Hash, &'a Edition, u32, &'a Copy) }
-            let (own, all) = (method == "abm_nftsByOwner", c.state.nfts());
-            let mut rows: Vec<Row> = all.iter().filter(|(_, i)| if own { i.owner == a } else { i.creator == a }).map(|(id, i)| Row::Single(id, i)).collect();
-            for (id, e) in all.editions() {
-                if own { rows.extend(e.copies().filter(|(_, k)| k.owner == a).map(|(n, k)| Row::One(id, e, n, k))); }
-                else if e.creator == a { rows.push(Row::Whole(id, e)); }
+            enum Row<'a> {
+                Single(&'a Hash, &'a Item),
+                Whole(&'a Hash, &'a Edition),
+                One(&'a Hash, &'a Edition, u32, &'a Copy),
             }
-            Ok(page(p, rows, |r| match r { Row::Single(id, i) => nft_json(id, i), Row::Whole(id, e) => edition_json(id, e), Row::One(id, e, n, k) => copy_json(id, e, *n, k) }))
+            let (own, all) = (method == "abm_nftsByOwner", c.state.nfts());
+            let mut rows: Vec<Row> =
+                all.iter().filter(|(_, i)| if own { i.owner == a } else { i.creator == a }).map(|(id, i)| Row::Single(id, i)).collect();
+            for (id, e) in all.editions() {
+                if own {
+                    rows.extend(e.copies().filter(|(_, k)| k.owner == a).map(|(n, k)| Row::One(id, e, n, k)));
+                } else if e.creator == a {
+                    rows.push(Row::Whole(id, e));
+                }
+            }
+            Ok(page(p, rows, |r| match r {
+                Row::Single(id, i) => nft_json(id, i),
+                Row::Whole(id, e) => edition_json(id, e, all),
+                Row::One(id, e, n, k) => copy_json(id, e, *n, k),
+            }))
         }
         "abm_nftHistory" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("expected an NFT id"))?)?;
-            Ok(json!(c.nft_txs(&id, num_param(p.get(2), 0, u32::MAX as u64) as u32, num_param(p.get(1), 20, 100) as usize).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
+            Ok(json!(c
+                .nft_txs(&id, num_param(p.get(2), 0, u32::MAX as u64) as u32, num_param(p.get(1), 20, 100) as usize)
+                .iter()
+                .map(|(t, l)| tx_json(t, Some(*l), &c))
+                .collect::<Vec<_>>()))
         }
         "abm_validateAddress" => Ok(json!(p.first().and_then(|v| v.as_str()).map(|s| Address::parse(s).is_ok()).unwrap_or(false))),
-        "abm_sendTx" => {
-            let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("expected a signed transaction in hex"))?;
-            let t = SignedTx::decode(&raw).map_err(|e| invalid(e.to_string()))?;
-            let id = c.submit(t).map_err(|e| RpcErr(-32000, e.to_string()))?;
-            Ok(json!(to_hex(&id)))
-        }
         _ => Err(RpcErr(-32601, format!("unknown method {method}"))),
     }
 }
@@ -290,8 +343,15 @@ fn civil(days: u64) -> String {
 fn handle_one(chain: &Shared, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|m| m.as_str());
-    let params = match req.get("params") { Some(Value::Array(a)) => a.clone(), None | Some(Value::Null) => vec![], Some(v) => vec![v.clone()] };
-    let res = match method { Some(m) => call(chain, m, &params), None => Err(RpcErr(-32600, "no method".into())) };
+    let params = match req.get("params") {
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => vec![],
+        Some(v) => vec![v.clone()],
+    };
+    let res = match method {
+        Some(m) => call(chain, m, &params),
+        None => Err(RpcErr(-32600, "no method".into())),
+    };
     let id = id?; // a notification has no id and gets no reply
     Some(match res {
         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
@@ -301,7 +361,9 @@ fn handle_one(chain: &Shared, req: &Value) -> Option<Value> {
 
 pub fn handle_body(chain: &Shared, body: &[u8]) -> Value {
     match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Array(batch)) if !batch.is_empty() && batch.len() <= 50 => Value::Array(batch.iter().filter_map(|r| handle_one(chain, r)).collect()),
+        Ok(Value::Array(batch)) if !batch.is_empty() && batch.len() <= 50 => {
+            Value::Array(batch.iter().filter_map(|r| handle_one(chain, r)).collect())
+        }
         Ok(v @ Value::Object(_)) => handle_one(chain, &v).unwrap_or(Value::Null),
         Ok(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "invalid request" } }),
         Err(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }),
@@ -314,14 +376,21 @@ fn respond(s: &mut TcpStream, code: u16, reason: &str, body: &[u8]) {
 }
 
 /// Reads from the socket until one common deadline instead of a timeout per read.
-pub(crate) struct Deadline { s: TcpStream, until: Instant }
+pub(crate) struct Deadline {
+    s: TcpStream,
+    until: Instant,
+}
 impl Deadline {
-    pub(crate) fn new(s: TcpStream, time: Duration) -> Self { Deadline { s, until: Instant::now() + time } }
+    pub(crate) fn new(s: TcpStream, time: Duration) -> Self {
+        Deadline { s, until: Instant::now() + time }
+    }
 }
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         self.s.set_read_timeout(Some(left))?;
         self.s.read(buf)
     }
@@ -329,31 +398,54 @@ impl Read for Deadline {
 
 fn serve_conn(chain: &Shared, mut s: TcpStream) {
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    let mut r = BufReader::new(match s.try_clone() { Ok(c) => Deadline::new(c, REQUEST_TIME), Err(_) => return });
+    let mut r = BufReader::new(match s.try_clone() {
+        Ok(c) => Deadline::new(c, REQUEST_TIME),
+        Err(_) => return,
+    });
     let mut line = String::new();
-    if r.by_ref().take(2049).read_line(&mut line).is_err() || line.len() > 2048 { return; }
+    if r.by_ref().take(2049).read_line(&mut line).is_err() || line.len() > 2048 {
+        return;
+    }
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
     let (mut len, mut seen) = (0usize, line.len());
     loop {
         let mut h = String::new();
-        match r.by_ref().take(MAX_HEADER as u64 + 1).read_line(&mut h) { Ok(n) if n > 0 => {} _ => return }
+        match r.by_ref().take(MAX_HEADER as u64 + 1).read_line(&mut h) {
+            Ok(n) if n > 0 => {}
+            _ => return,
+        }
         seen += h.len();
-        if seen > MAX_HEADER { return respond(&mut s, 431, "Request Header Fields Too Large", b"{}"); }
+        if seen > MAX_HEADER {
+            return respond(&mut s, 431, "Request Header Fields Too Large", b"{}");
+        }
         let t = h.trim_end();
-        if t.is_empty() { break; }
-        if let Some((k, v)) = t.split_once(':') { if k.eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(usize::MAX); } }
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(usize::MAX);
+            }
+        }
     }
     match (method, path) {
         ("OPTIONS", _) => respond(&mut s, 204, "No Content", b""),
         ("GET", "/health") => {
-            let st = status(&chain.lock().unwrap());
-            respond(&mut s, 200, "OK", json!({ "ok": true, "height": st["height"], "headTimestamp": st["headTimestamp"] }).to_string().as_bytes())
+            let (height, time) = {
+                let c = read(chain);
+                (c.height(), c.head().timestamp_ms)
+            };
+            respond(&mut s, 200, "OK", json!({ "ok": true, "height": height, "headTimestamp": time }).to_string().as_bytes())
         }
         ("POST", "/") | ("POST", "/rpc") => {
-            if len > MAX_BODY { return respond(&mut s, 413, "Payload Too Large", br#"{"error":"body too large"}"#); }
+            if len > MAX_BODY {
+                return respond(&mut s, 413, "Payload Too Large", br#"{"error":"body too large"}"#);
+            }
             let mut body = vec![0u8; len];
-            if r.read_exact(&mut body).is_err() { return; }
+            if r.read_exact(&mut body).is_err() {
+                return;
+            }
             let out = handle_body(chain, &body);
             respond(&mut s, 200, "OK", out.to_string().as_bytes())
         }
@@ -370,7 +462,10 @@ pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
     for _ in 0..WORKERS {
         let (rx, chain) = (rx.clone(), chain.clone());
         thread::spawn(move || loop {
-            let s = match rx.lock().unwrap().recv() { Ok(s) => s, Err(_) => return };
+            let s = match rx.lock().unwrap().recv() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
             serve_conn(&chain, s);
         });
     }
