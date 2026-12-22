@@ -13,8 +13,8 @@ We would rather state this plainly than have you find out.
 | Chain id | 7177 | 7178 |
 | Consensus | Proof of Authority with one validator | BFT, more than 2/3 of 4 validators |
 | Who runs them | the Abium team | the Abium team, all four on one server |
-| Changing the validators | only with a new version, see below | by votes of the validators, 7 days in advance |
-| Software | branch [`mainnet`](../../tree/mainnet), 0.1.3 | branch `master`, 0.6.0 |
+| Changing the validators | by votes of the validators, 7 days in advance | by votes of the validators, 7 days in advance |
+| Software | [release 0.6.1](../../releases/tag/v0.6.1) | branch `master`, 0.6 |
 | Supply | 21,000,000 ABM, allocated to one team address in genesis | 1,000,000 test ABM without value |
 
 - Mainnet is **not decentralized yet**. You trust one validator to stay online, not to censor transfers and not to rewrite recent blocks. It cannot move your ABM.
@@ -22,10 +22,10 @@ We would rather state this plainly than have you find out.
 - There are no smart contracts. The chain transfers and locks ABM and records who owns which NFT, and nothing else.
 - Nothing here is an offer or a promise of income.
 
-**Where this is going:** the team should not be able to decide anything alone. The code for that is here: validators are [added and removed by votes](docs/protocol.md#votes-on-the-validator-set), without an administrator key, and it runs on the testnet. Code is not enough, though: as long as all validators are ours, so are all votes. Next steps:
+**Where this is going:** the team should not be able to decide anything alone. The code for that is here: validators are [added and removed by votes](docs/protocol.md#votes-on-the-validator-set), without an administrator key, on mainnet and on the testnet. Code is not enough, though: as long as all validators are ours, so are all votes. Next steps:
 
 1. Independent validators on the testnet, until Abium holds at most one of seven. [Become one](docs/validator.md).
-2. Mainnet moves to this version. Its history stays: this version already reads it.
+2. ~~Mainnet moves to this version.~~ Done on 23 December 2026. All blocks, balances and NFTs stayed.
 3. An [independent audit](docs/audit-scope.md).
 4. The same operators join mainnet by the same votes.
 
@@ -39,6 +39,8 @@ cargo build --release
 
 # a full node of the testnet: downloads every block and checks it, needs no key
 ./target/release/abium run --data ./data --genesis networks/testnet.json --follow https://abiumhub.ru/testnet/rpc
+
+# the same for mainnet: networks/mainnet.json and https://abiumhub.ru/rpc
 
 # in another terminal
 ./target/release/abium status

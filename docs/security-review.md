@@ -38,7 +38,7 @@ Problems in consensus and between validators never affected mainnet, which has a
 - There is no penalty for a dishonest validator yet. Its contradicting votes are ignored, not punished.
 - Accounts and indexes are kept in memory, and the state root is computed from all accounts for every block. This suits a small network and will need work as it grows.
 - Traffic between validators is not encrypted. An observer learns who talks to whom.
-- RPC requests read the chain side by side, and a new block goes before waiting requests. Listing NFTs by owner still visits every copy. A public RPC belongs on a full node and not on a validator. On mainnet the validator itself still answers requests; the move is prepared.
+- RPC requests read the chain side by side, and a new block goes before waiting requests. Listing NFTs by owner still visits every copy. A public RPC belongs on a full node and not on a validator. On mainnet a full node without a key answers the requests since 23 December 2026.
 - A panic stops the process on purpose: a state that may be half changed is not used any further. The service manager restarts the node, which verifies every block again.
 - Addresses have 160 bits. Finding two keys with one address takes about 2⁸⁰ operations; taking over an existing address takes 2¹⁶⁰.
 - Votes for "no block" are not bound to a network, so a validator key must not be used on two networks.

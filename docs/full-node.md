@@ -47,4 +47,16 @@ Build the new version and restart. All blocks on disk are checked again at start
 
 ## Mainnet
 
-Mainnet still runs the earlier version from the [`mainnet`](https://github.com/AbiumFund/abium-chain/tree/mainnet) branch. This version reads and verifies its whole history (`networks/mainnet.json`), but the mainnet node does not hand out raw blocks yet, so there is nothing to follow until it moves to this version. Its RPC is `https://abiumhub.ru/rpc`.
+Since 23 December 2026 mainnet runs this version, and anyone can check it:
+
+```sh
+./target/release/abium run --data ./data-mainnet --genesis networks/mainnet.json --follow https://abiumhub.ru/rpc --rpc 127.0.0.1:8650
+```
+
+Its `genesisHash` must be
+
+```
+mainnet  9fda62fa5cebb5d098484d1166f807242a17e29d827b6c6d5a9ac5c67d684cbf
+```
+
+Mainnet has a single validator today. Your node proves that every signature, balance and rule is right and that the history you have seen is not rewritten. It cannot prove that a transfer was not held back.

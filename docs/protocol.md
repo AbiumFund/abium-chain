@@ -71,7 +71,7 @@ A transfer is valid if it can be paid from the coins that are not locked. After 
 
 **The clock.** Locks and votes wait for the time written in the blocks. Honest validators do not vote for a block more than 10 seconds ahead of their clock, but a majority acting together could move the time. Full nodes do not follow: they refuse a block that is dated more than 5 minutes ahead until its time has come.
 
-Locks need a node of version 0.6.0; mainnet does not have them yet. `abium lock` shows the schedule and sends it with `--yes`, `abm_getAccount` returns `availableAbm`, `lockedAbm` and `locks`, `abm_locks [limit, offset]` lists all addresses with locks.
+Locks need a node of version 0.6.0. `abium lock` shows the schedule and sends it with `--yes`, `abm_getAccount` returns `availableAbm`, `lockedAbm` and `locks`, `abm_locks [limit, offset]` lists all addresses with locks.
 
 ## Votes on the validator set
 
