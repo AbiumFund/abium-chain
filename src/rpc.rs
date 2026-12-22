@@ -1,0 +1,316 @@
+//! JSON-RPC 2.0 поверх HTTP/1.1 — свой небольшой сервер на стандартной библиотеке.
+//! Методы abm_*: статус, блоки, транзакции, счета, отправка подписанной транзакции.
+
+use crate::chain::{Chain, TxLoc};
+use crate::codec::{from_hex, to_hex};
+use crate::crypto::{Address, Hash};
+use crate::types::{fmt_abm, Block, SignedTx};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub type Shared = Arc<Mutex<Chain>>;
+
+const MAX_BODY: usize = 512 * 1024;
+const MAX_HEADER: usize = 16 * 1024;
+const WORKERS: usize = 16;
+/// The whole request must arrive within this time, so slow senders cannot hold a worker.
+const REQUEST_TIME: Duration = Duration::from_secs(15);
+
+static STARTED: OnceLock<u64> = OnceLock::new();
+
+pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 }
+
+struct RpcErr(i64, String);
+type R = Result<Value, RpcErr>;
+fn invalid(msg: impl Into<String>) -> RpcErr { RpcErr(-32602, msg.into()) }
+
+fn hash_param(v: &Value) -> Result<Hash, RpcErr> {
+    v.as_str().and_then(from_hex).and_then(|b| b.try_into().ok()).ok_or_else(|| invalid("ожидается хеш: 64 hex-символа"))
+}
+fn addr_param(v: &Value) -> Result<Address, RpcErr> {
+    Address::parse(v.as_str().ok_or_else(|| invalid("ожидается адрес abm1…"))?).map_err(invalid)
+}
+fn num_param(v: Option<&Value>, def: u64, max: u64) -> u64 { v.and_then(|x| x.as_u64()).unwrap_or(def).min(max) }
+
+pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
+    json!({
+        "id": to_hex(&t.id()), "from": t.tx.sender().to_string(), "to": t.tx.to.to_string(),
+        "amount": t.tx.amount.to_string(), "amountAbm": fmt_abm(t.tx.amount), "fee": t.tx.fee.to_string(), "feeAbm": fmt_abm(t.tx.fee),
+        "nonce": t.tx.nonce, "memo": String::from_utf8_lossy(&t.tx.memo), "timestamp": t.tx.timestamp_ms,
+        "status": if loc.is_some() { "confirmed" } else { "pending" },
+        "block": loc.map(|l| l.height), "index": loc.map(|l| l.index),
+        "blockTime": loc.and_then(|l| c.meta(l.height)).map(|m| m.timestamp_ms),
+        "confirmations": loc.map(|l| c.height() - l.height + 1).unwrap_or(0),
+    })
+}
+fn block_json(b: &Block, full: bool, c: &Chain) -> Value {
+    let h = &b.header;
+    json!({
+        "height": h.height, "hash": to_hex(&b.hash()), "prev": to_hex(&h.prev), "timestamp": h.timestamp_ms,
+        "txRoot": to_hex(&h.tx_root), "stateRoot": to_hex(&h.state_root), "txCount": h.tx_count,
+        "proposer": if h.height == 0 { Value::Null } else { json!(h.proposer.address().to_string()) },
+        "size": b.encode().len(),
+        "txs": if full { b.txs.iter().enumerate().map(|(i, t)| tx_json(t, Some(TxLoc { height: h.height, index: i as u32 }), c)).collect::<Vec<_>>() }
+               else { b.txs.iter().map(|t| json!(to_hex(&t.id()))).collect() },
+    })
+}
+
+/// Загрузка за последнюю минуту в процентах от целевой.
+fn load_pct(c: &Chain) -> f64 {
+    let since = now_ms().saturating_sub(60_000);
+    let txs: u64 = (0..=c.height()).rev().map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= since)).map(|m| m.tx_count as u64).sum();
+    let target = crate::fee::TARGET_TXS as f64 * 60_000.0 / c.genesis.block_time_ms.max(1) as f64;
+    (txs as f64 / target * 1000.0).round() / 10.0
+}
+
+fn status(c: &Chain) -> Value {
+    let head = c.head();
+    let h = c.height();
+    // среднее время блока и TPS за последние до 100 блоков
+    let from = h.saturating_sub(100);
+    let (avg, tps) = match (c.meta(from), h > from) {
+        (Some(m0), true) => {
+            let span = head.timestamp_ms.saturating_sub(m0.timestamp_ms).max(1) as f64 / 1000.0;
+            let txs: u64 = (from + 1..=h).filter_map(|i| c.meta(i)).map(|m| m.tx_count as u64).sum();
+            (span / (h - from) as f64, txs as f64 / span)
+        }
+        _ => (0.0, 0.0),
+    };
+    let day = now_ms().saturating_sub(86_400_000);
+    let txs24h: u64 = (0..=h).rev().map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= day)).map(|m| m.tx_count as u64).sum();
+    json!({
+        "chainId": c.genesis.chain_id, "name": c.genesis.name, "symbol": c.genesis.symbol,
+        "height": h, "headHash": to_hex(&head.hash), "headTimestamp": head.timestamp_ms,
+        "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
+        "accounts": c.state.accounts(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
+        "minFee": c.suggested_fee().to_string(), "minFeeAbm": fmt_abm(c.suggested_fee()),
+        // комиссия зависит от загрузки: сейчас / минимум сети / во сколько раз выше минимума / загрузка за минуту в % от цели
+        "nextFeeAbm": fmt_abm(c.next_fee()), "floorFeeAbm": fmt_abm(c.min_fee), "feeRatio": c.next_fee() as f64 / c.min_fee.max(1) as f64,
+        "loadPct": load_pct(c), "targetTps": crate::fee::TARGET_TXS as f64 * 1000.0 / c.genesis.block_time_ms.max(1) as f64, "consensus": "Proof of Authority",
+        "validators": c.validators().iter().map(|v| v.address().to_string()).collect::<Vec<_>>(),
+        "engine": concat!("abium-chain/", env!("CARGO_PKG_VERSION")),
+        "genesisHash": c.meta(0).map(|m| to_hex(&m.hash)), "startedAt": STARTED.get().copied(),
+        "blockTimeMs": c.genesis.block_time_ms, "emptyBlockMs": c.genesis.empty_block_ms,
+    })
+}
+
+fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
+    let mut c = chain.lock().unwrap();
+    match method {
+        "abm_status" => Ok(status(&c)),
+        // min_fee здесь — комиссия, с которой перевод пройдёт сейчас: кошельки берут её отсюда
+        "abm_chainInfo" => {
+            let mut g = serde_json::to_value(&c.genesis).unwrap();
+            g["min_fee"] = json!(fmt_abm(c.suggested_fee()));
+            g["floor_fee"] = json!(c.genesis.min_fee);
+            Ok(g)
+        }
+        // Комиссия и число переводов в последних N блоках, старые первыми
+        "abm_feeHistory" => {
+            let n = num_param(p.first(), 60, 500);
+            let h = c.height();
+            Ok(json!((h.saturating_sub(n.saturating_sub(1))..=h).filter_map(|i| c.meta(i).map(|m| json!({
+                "height": i, "timestamp": m.timestamp_ms, "txCount": m.tx_count, "feeAbm": fmt_abm(m.fee) }))).collect::<Vec<_>>()))
+        }
+        "abm_height" => Ok(json!(c.height())),
+        "abm_getBlock" => {
+            let full = p.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+            let b = match p.first() {
+                Some(Value::Number(n)) => n.as_u64().and_then(|h| c.block(h)),
+                Some(v @ Value::String(_)) => c.block_by_hash(&hash_param(v)?),
+                None => c.block(c.height()),
+                _ => return Err(invalid("ожидается высота или хеш блока")),
+            };
+            Ok(b.map_or(Value::Null, |b| block_json(&b, full, &c)))
+        }
+        "abm_recentBlocks" => {
+            let n = num_param(p.first(), 10, 100);
+            let h = c.height();
+            Ok(json!((0..n).filter_map(|i| h.checked_sub(i)).filter_map(|i| c.meta(i).map(|m| json!({
+                "height": i, "hash": to_hex(&m.hash), "timestamp": m.timestamp_ms, "txCount": m.tx_count,
+                "proposer": if i == 0 { Value::Null } else { json!(m.proposer.address().to_string()) } }))).collect::<Vec<_>>()))
+        }
+        "abm_recentTxs" => {
+            let n = num_param(p.first(), 10, 100) as usize;
+            let mut out = Vec::new();
+            let mut h = c.height();
+            while out.len() < n {
+                if c.meta(h).is_some_and(|m| m.tx_count > 0) {
+                    if let Some(b) = c.block(h) {
+                        for (i, t) in b.txs.iter().enumerate().rev() {
+                            if out.len() >= n { break; }
+                            out.push(tx_json(t, Some(TxLoc { height: h, index: i as u32 }), &c));
+                        }
+                    }
+                }
+                if h == 0 { break; }
+                h -= 1;
+            }
+            Ok(json!(out))
+        }
+        "abm_getTx" => {
+            let id = hash_param(p.first().ok_or_else(|| invalid("нужен id транзакции"))?)?;
+            Ok(c.tx(&id).map_or(Value::Null, |(t, loc)| tx_json(&t, loc, &c)))
+        }
+        "abm_getAccount" => {
+            let a = addr_param(p.first().ok_or_else(|| invalid("нужен адрес"))?)?;
+            let acc = c.state.get(&a);
+            Ok(json!({ "address": a.to_string(), "balance": acc.balance.to_string(), "balanceAbm": fmt_abm(acc.balance), "nonce": acc.nonce,
+                "pendingNonce": c.mempool.pending_nonce(&a, &c.state), "txCount": c.address_tx_count(&a),
+                "isValidator": c.validators().iter().any(|v| v.address() == a) }))
+        }
+        "abm_addressTxs" => {
+            let a = addr_param(p.first().ok_or_else(|| invalid("нужен адрес"))?)?;
+            let limit = num_param(p.get(1), 20, 100) as usize;
+            let offset = num_param(p.get(2), 0, 1_000_000) as usize;
+            Ok(json!(c.address_txs(&a, limit, offset).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
+        }
+        // Транзакции по дням (UTC) за последние N дней: [{ day: "2026-12-20", txs, blocks }]
+        "abm_txChart" => {
+            let days = num_param(p.first(), 7, 90).max(1);
+            let today = now_ms() / 86_400_000;
+            let from = today.saturating_sub(days - 1);
+            let mut buckets = vec![(0u64, 0u64); days as usize];
+            let mut h = c.height();
+            loop {
+                let Some(m) = c.meta(h) else { break };
+                let d = m.timestamp_ms / 86_400_000;
+                if d < from { break; }
+                if d <= today && h > 0 { let b = &mut buckets[(d - from) as usize]; b.0 += m.tx_count as u64; b.1 += 1; }
+                if h == 0 { break; }
+                h -= 1;
+            }
+            Ok(json!(buckets.iter().enumerate().map(|(i, (txs, blocks))| {
+                let day = from + i as u64;
+                json!({ "day": civil(day), "txs": txs, "blocks": blocks })
+            }).collect::<Vec<_>>()))
+        }
+        "abm_validateAddress" => Ok(json!(p.first().and_then(|v| v.as_str()).map(|s| Address::parse(s).is_ok()).unwrap_or(false))),
+        "abm_sendTx" => {
+            let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("ожидается подписанная транзакция в hex"))?;
+            let t = SignedTx::decode(&raw).map_err(|e| invalid(e.to_string()))?;
+            let id = c.submit(t).map_err(|e| RpcErr(-32000, e.to_string()))?;
+            Ok(json!(to_hex(&id)))
+        }
+        _ => Err(RpcErr(-32601, format!("неизвестный метод {method}"))),
+    }
+}
+
+/// Дни от 1970-01-01 → "ГГГГ-ММ-ДД" (алгоритм Хиннанта, без сторонних библиотек).
+fn civil(days: u64) -> String {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn handle_one(chain: &Shared, req: &Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(|m| m.as_str());
+    let params = match req.get("params") { Some(Value::Array(a)) => a.clone(), None | Some(Value::Null) => vec![], Some(v) => vec![v.clone()] };
+    let res = match method { Some(m) => call(chain, m, &params), None => Err(RpcErr(-32600, "нет method".into())) };
+    let id = id?; // уведомление (без id) — без ответа
+    Some(match res {
+        Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+        Err(RpcErr(code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+    })
+}
+
+pub fn handle_body(chain: &Shared, body: &[u8]) -> Value {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(batch)) if !batch.is_empty() && batch.len() <= 50 => Value::Array(batch.iter().filter_map(|r| handle_one(chain, r)).collect()),
+        Ok(v @ Value::Object(_)) => handle_one(chain, &v).unwrap_or(Value::Null),
+        Ok(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "неверный запрос" } }),
+        Err(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "это не JSON" } }),
+    }
+}
+
+fn respond(s: &mut TcpStream, code: u16, reason: &str, body: &[u8]) {
+    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nConnection: close\r\n\r\n", body.len());
+    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
+}
+
+/// Reads from the socket until one common deadline instead of a timeout per read.
+struct Deadline { s: TcpStream, until: Instant }
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+        self.s.set_read_timeout(Some(left))?;
+        self.s.read(buf)
+    }
+}
+
+fn serve_conn(chain: &Shared, mut s: TcpStream) {
+    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut r = BufReader::new(match s.try_clone() { Ok(c) => Deadline { s: c, until: Instant::now() + REQUEST_TIME }, Err(_) => return });
+    let mut line = String::new();
+    if r.by_ref().take(2049).read_line(&mut line).is_err() || line.len() > 2048 { return; }
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
+    let (mut len, mut seen) = (0usize, line.len());
+    loop {
+        let mut h = String::new();
+        match r.by_ref().take(MAX_HEADER as u64 + 1).read_line(&mut h) { Ok(n) if n > 0 => {} _ => return }
+        seen += h.len();
+        if seen > MAX_HEADER { return respond(&mut s, 431, "Request Header Fields Too Large", b"{}"); }
+        let t = h.trim_end();
+        if t.is_empty() { break; }
+        if let Some((k, v)) = t.split_once(':') { if k.eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(usize::MAX); } }
+    }
+    match (method, path) {
+        ("OPTIONS", _) => respond(&mut s, 204, "No Content", b""),
+        ("GET", "/health") => {
+            let st = status(&chain.lock().unwrap());
+            respond(&mut s, 200, "OK", json!({ "ok": true, "height": st["height"], "headTimestamp": st["headTimestamp"] }).to_string().as_bytes())
+        }
+        ("POST", "/") | ("POST", "/rpc") => {
+            if len > MAX_BODY { return respond(&mut s, 413, "Payload Too Large", br#"{"error":"body too large"}"#); }
+            let mut body = vec![0u8; len];
+            if r.read_exact(&mut body).is_err() { return; }
+            let out = handle_body(chain, &body);
+            respond(&mut s, 200, "OK", out.to_string().as_bytes())
+        }
+        _ => respond(&mut s, 404, "Not Found", br#"{"error":"POST / with JSON-RPC 2.0"}"#),
+    }
+}
+
+/// Запустить RPC: фиксированный пул потоков, соединения — через очередь (не плодим потоки под нагрузкой).
+pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    let _ = STARTED.set(now_ms());
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(256);
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..WORKERS {
+        let (rx, chain) = (rx.clone(), chain.clone());
+        thread::spawn(move || loop {
+            let s = match rx.lock().unwrap().recv() { Ok(s) => s, Err(_) => return };
+            serve_conn(&chain, s);
+        });
+    }
+    for s in listener.incoming().flatten() {
+        if tx.try_send(s).is_err() { /* очередь полна — соединение сбрасываем */ }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn civil_dates() {
+        assert_eq!(super::civil(0), "1970-01-01");
+        assert_eq!(super::civil(20_807), "2026-12-20");
+        assert_eq!(super::civil(11_016), "2000-02-29");
+    }
+}
