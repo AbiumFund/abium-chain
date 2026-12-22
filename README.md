@@ -49,7 +49,7 @@ Test coins are free: [abiumhub.ru/testnet](https://abiumhub.ru/testnet).
 | Addresses | `abm1…`: 20 bytes of the BLAKE3 hash of an Ed25519 public key, own base32 alphabet, checksum against typos |
 | Signatures | Ed25519 with strict verification |
 | Transfers | own canonical binary format, replay protection through nonce and chain id, memo up to 256 bytes |
-| NFTs | issue, price, purchase and gift are built into the chain; a purchase swaps ABM and the item in one transaction |
+| NFTs | single items and editions with numbered copies are built into the chain; a purchase swaps ABM and the item in one transaction |
 | Fees | start at 0.0001 ABM and follow network load, at most 12.5 % per second |
 | Consensus | Byzantine fault tolerant voting, similar to Tendermint; a block is final with more than 2/3 of the validators |
 | Blocks | every second when there are transfers, a heartbeat block otherwise |

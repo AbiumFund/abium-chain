@@ -40,12 +40,20 @@ An NFT transaction has version = 2 and the fields of a transfer with an empty me
 | set the price | 2, id (32), price (16) | own address, 0 |
 | buy | 3, id (32) | the owner, exactly the price |
 | give | 4, id (32) | the new owner, 0 |
+| issue an edition | 5, content (32), name (`bytes`, at most 64, UTF-8), price (16), copies (4) | own address, 0 |
+| set the price of a copy | 6, id (32), number (4), price (16) | own address, 0 |
+| buy a copy | 7, id (32), number (4) | the owner, exactly the price |
+| give a copy | 8, id (32), number (4) | the new owner, 0 |
 
 The id of an item is `H("nft-id", creator ‖ content)`, where the content is the plain BLAKE3 hash of the picture file. One creator can therefore issue one picture only once, but anyone can issue the same picture under their own address: check the creator. The picture itself is not on the chain.
 
 A price of 0 means not for sale. A purchase or a gift sets the price to 0. The buyer signs the owner and the price, so if either has changed meanwhile, the purchase is invalid and nothing is taken, not even the fee. Fees are the same as for transfers. The chain knows no royalties.
 
-Nodes older than 0.3.0 (mainnet: 0.1.1) cannot read version 2 and stop at the first block that contains one.
+**Editions.** An edition is one picture with 1 to 1,000,000 numbered copies. Copies are created when they are bought or given away: the first one gets number 1, the next one number 2. The number is assigned by the block, never changes and stays with the copy when it is sold on. The size of an edition cannot be changed after it is issued.
+
+In actions 6, 7 and 8, number 0 means the next new copy. New copies belong to the creator, who alone sets their price and can give them away, also to their own address. Any other number means that copy, and only its owner can sell it or give it away. Creators can turn a single item into an edition while they still own it; its id stays the same.
+
+Actions 5 to 8 need a node of version 0.4.0 (mainnet: 0.1.2), actions 1 to 4 a node of version 0.3.0 (mainnet: 0.1.1). An older node cannot read a newer action and stops at the first block that contains one.
 
 ## Blocks
 
@@ -55,7 +63,7 @@ An encoded block is header, signature, varint count and `bytes` of each transfer
 
 Block 0 is unsigned and commits to the whole genesis file, so two networks never share a history.
 
-**Merkle roots.** Leaves are `H("merkle-leaf", x)`, inner nodes `H("merkle-node", left ‖ right)`, an odd node moves up unchanged, an empty list is `H("merkle-empty", "")`. The state root covers all non-empty accounts sorted by address, each as `H("account", address ‖ balance ‖ nonce)`. Once the first NFT exists, the state root is `H("state", accounts root ‖ NFT root)`, where the NFT root covers all items sorted by id, each as `H("nft", id ‖ creator ‖ owner ‖ content ‖ name ‖ price)`.
+**Merkle roots.** Leaves are `H("merkle-leaf", x)`, inner nodes `H("merkle-node", left ‖ right)`, an odd node moves up unchanged, an empty list is `H("merkle-empty", "")`. The state root covers all non-empty accounts sorted by address, each as `H("account", address ‖ balance ‖ nonce)`. Once the first NFT exists, the state root is `H("state", accounts root ‖ NFT root)`, where the NFT root covers all items sorted by id, each as `H("nft", id ‖ creator ‖ owner ‖ content ‖ name ‖ price)`. Once the first edition exists, the NFT root is `H("nfts", items root ‖ editions root)`. The editions root covers all editions sorted by id, each as `H("nft-edition", id ‖ creator ‖ content ‖ name ‖ price ‖ size ‖ copies sold ‖ copies root)`, and the copies root covers the copies in groups of 256, each group as `H("nft-copies", owner ‖ price ‖ …)` in the order of their numbers.
 
 **Limits.** At most 10,000 transfers per block. Time must increase, and a validator does not vote for a block more than 10 seconds ahead of its clock.
 
@@ -86,4 +94,4 @@ TCP frames with a 4-byte length. Both sides send `ABIUM/1\n`, the genesis hash, 
 
 ## RPC
 
-JSON-RPC 2.0 over HTTP POST. The methods for wallets and applications are described in the [developer guide](https://abiumhub.ru/developers). NFTs are read with `abm_getNft [id]`, `abm_nftsByOwner [address, limit, offset]`, `abm_nftsByCreator [address, limit, offset]` and `abm_nftHistory [id, limit]`. Full nodes also use `abm_getRawBlocks [from, count]`, which returns encoded blocks in hex.
+JSON-RPC 2.0 over HTTP POST. The methods for wallets and applications are described in the [developer guide](https://abiumhub.ru/developers). NFTs are read with `abm_getNft [id, number]`, `abm_nftsByOwner [address, limit, offset]`, `abm_nftsByCreator [address, limit, offset]`, `abm_nftOffers [id, limit, offset]` and `abm_nftHistory [id, limit, number]`. Without a number, `abm_getNft` returns the whole edition and `abm_nftHistory` the history of all its copies. Full nodes also use `abm_getRawBlocks [from, count]`, which returns encoded blocks in hex.

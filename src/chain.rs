@@ -75,7 +75,11 @@ pub struct Chain {
     by_hash: HashMap<Hash, u64>,
     txs: HashMap<Hash, TxLoc>,
     by_address: HashMap<Address, Vec<TxLoc>>,
-    by_nft: HashMap<Hash, Vec<TxLoc>>,
+    /// History of NFTs. Number 0 is the whole work, 1 and up are single copies of an edition.
+    by_nft: HashMap<(Hash, u32), Vec<TxLoc>>,
+    /// Which copy a transaction is about: a new copy gets its number only in the block.
+    copy_of: HashMap<Hash, u32>,
+    new_copies: HashMap<Hash, u32>,
     total_txs: u64,
 }
 
@@ -128,7 +132,7 @@ impl Chain {
         let state = genesis.initial_state().map_err(ChainError::Invalid)?;
         let store = BlockFile::open(&dir.join("blocks.dat"))?;
         let mut chain = Chain { genesis, min_fee, next_fee: min_fee, validators, state, mempool: Mempool::default(), store, metas: vec![], by_hash: HashMap::new(),
-            txs: HashMap::new(), by_address: HashMap::new(), by_nft: HashMap::new(), total_txs: 0 };
+            txs: HashMap::new(), by_address: HashMap::new(), by_nft: HashMap::new(), copy_of: HashMap::new(), new_copies: HashMap::new(), total_txs: 0 };
         let g = chain.genesis.block(&chain.state);
         if chain.store.count() == 0 {
             chain.store.append(&g.encode())?;
@@ -194,10 +198,11 @@ impl Chain {
         }).collect()
     }
     /// Everything that happened to an NFT, newest first.
-    pub fn nft_txs(&self, id: &Hash, limit: usize) -> Vec<(SignedTx, TxLoc)> {
-        let Some(list) = self.by_nft.get(id) else { return vec![] };
+    pub fn nft_txs(&self, id: &Hash, serial: u32, limit: usize) -> Vec<(SignedTx, TxLoc)> {
+        let Some(list) = self.by_nft.get(&(*id, serial)) else { return vec![] };
         list.iter().rev().take(limit).filter_map(|l| self.block(l.height).and_then(|b| b.txs.get(l.index as usize).cloned()).map(|t| (t, *l))).collect()
     }
+    pub fn copy_of(&self, tx: &Hash) -> Option<u32> { self.copy_of.get(tx).copied() }
     pub fn address_tx_count(&self, a: &Address) -> usize { self.by_address.get(a).map_or(0, |l| l.len()) }
 
     /// Accepts a transaction into the queue.
@@ -304,7 +309,15 @@ impl Chain {
             let (from, to) = (t.tx.sender(), t.tx.to);
             self.by_address.entry(from).or_default().push(loc);
             if to != from { self.by_address.entry(to).or_default().push(loc); }
-            if let Some(op) = &t.tx.nft { self.by_nft.entry(op.id(&from)).or_default().push(loc); }
+            if let Some(op) = &t.tx.nft {
+                let id = op.id(&from);
+                self.by_nft.entry((id, 0)).or_default().push(loc);
+                let serial = if op.is_new_copy() { let n = self.new_copies.entry(id).or_default(); *n += 1; *n } else { op.serial().unwrap_or(0) };
+                if serial > 0 {
+                    self.by_nft.entry((id, serial)).or_default().push(loc);
+                    self.copy_of.insert(t.id(), serial);
+                }
+            }
         }
         self.total_txs += b.txs.len() as u64;
         self.by_hash.insert(b.hash(), h);
@@ -395,12 +408,34 @@ mod tests {
             // y can go on with ordinary transfers
             c.submit(tx(&y, 0, seller.address(), UNIT, fee, None)).unwrap();
             assert_eq!(c.produce(&v, g.timestamp_ms + 3000).unwrap().unwrap().txs.len(), 1);
-            assert_eq!(c.nft_txs(&id, 10).iter().map(|(t, _)| t.tx.nft.as_ref().unwrap().kind()).collect::<Vec<_>>(), ["buy", "mint"]);
+            assert_eq!(c.nft_txs(&id, 0, 10).iter().map(|(t, _)| t.tx.nft.as_ref().unwrap().kind()).collect::<Vec<_>>(), ["buy", "mint"]);
             root = c.state.root();
         }
+        {
+            let c = Chain::open(&dir, g.clone()).unwrap();
+            assert_eq!(c.state.root(), root);
+            assert_eq!(c.state.nfts().get(&id).unwrap().owner, x.address());
+        }
+        // an edition: both buyers in one block get a copy, each with its own number
+        let id = item_id(&seller.address(), &[8; 32]);
+        let root = {
+            let mut c = Chain::open(&dir, g.clone()).unwrap();
+            c.submit(tx(&seller, 1, seller.address(), 0, fee, Some(NftOp::Edition { content: [8; 32], name: "Hippo".into(), price: UNIT, supply: 300_000 }))).unwrap();
+            c.produce(&v, g.timestamp_ms + 4000).unwrap().unwrap();
+            c.submit(tx(&x, 1, seller.address(), UNIT, fee * 3, Some(NftOp::BuyCopy { id, serial: 0 }))).unwrap();
+            c.submit(tx(&y, 1, seller.address(), UNIT, fee * 2, Some(NftOp::BuyCopy { id, serial: 0 }))).unwrap();
+            assert_eq!(c.produce(&v, g.timestamp_ms + 5000).unwrap().unwrap().txs.len(), 2);
+            c.submit(tx(&x, 2, y.address(), 0, fee, Some(NftOp::GiveCopy { id, serial: 1 }))).unwrap();
+            c.produce(&v, g.timestamp_ms + 6000).unwrap().unwrap();
+            c.state.root()
+        };
         let c = Chain::open(&dir, g).unwrap();
         assert_eq!(c.state.root(), root);
-        assert_eq!(c.state.nfts().get(&id).unwrap().owner, x.address());
+        assert!(c.state.nfts().edition(&id).unwrap().copies().all(|(_, k)| k.owner == y.address()));
+        let kinds = |n| c.nft_txs(&id, n, 10).iter().map(|(t, _)| (t.tx.nft.as_ref().unwrap().kind(), c.copy_of(&t.id()))).collect::<Vec<_>>();
+        assert_eq!(kinds(0), [("give", Some(1)), ("buy", Some(2)), ("buy", Some(1)), ("edition", None)]);
+        assert_eq!(kinds(1), [("give", Some(1)), ("buy", Some(1))]);
+        assert_eq!(kinds(2), [("buy", Some(2))]);
         std::fs::remove_dir_all(dir).ok();
     }
 
