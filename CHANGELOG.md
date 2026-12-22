@@ -1,5 +1,9 @@
 # Changes
 
+## 0.5.1
+
+- `--follow` and `--rpc` accept `https://` addresses. Certificates are always checked.
+
 ## 0.5.0
 
 - **Validators vote on the validator set.** More than 2/3 of them add or remove a validator, the change takes effect after 7 days. There is no administrator key. New commands: `abium vote`, `abium validators`. New RPC method: `abm_validators`.

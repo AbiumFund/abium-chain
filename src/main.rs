@@ -4,10 +4,10 @@
 //!   abium genesis  --validator <key.json or public key> [--validator ...] --alloc abm1…=1000000 [--chain-id 7177] [--name Abium]
 //!                  [--block-ms 1000] [--empty-ms 30000] [--min-fee 0.0001] --out genesis.json
 //!   abium run      --data ./data --genesis genesis.json [--rpc 127.0.0.1:8645]
-//!                  full node:                --follow http://node:8645[,http://other:8645]
+//!                  full node:                --follow https://node/rpc[,http://other:8645]
 //!                  the only validator:       --key key.json --pass-file pass.txt
 //!                  one of several validators: --key key.json --pass-file pass.txt --listen 0.0.0.0:7001 --peers host:7001,host:7001
-//!                  a future validator:       the same with --follow http://node:8645, it starts signing when the others have voted it in
+//!                  a future validator:       the same with --follow https://node/rpc, it starts signing when the others have voted it in
 //!   abium transfer --key key.json --pass-file pass.txt --to abm1… --amount 1.5 [--fee 0.0001] [--memo text] [--rpc http://127.0.0.1:8645]
 //!   abium vote     --key key.json --pass-file pass.txt --add KEY | --remove KEY [--withdraw] [--rpc http://127.0.0.1:8645]
 //!   abium validators [--rpc http://127.0.0.1:8645]

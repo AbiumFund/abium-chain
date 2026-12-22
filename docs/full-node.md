@@ -13,10 +13,10 @@ cargo build --release
 ./target/release/abium run \
   --data ./data \
   --genesis networks/testnet.json \
-  --follow http://abiumhub.ru/testnet/rpc
+  --follow https://abiumhub.ru/testnet/rpc
 ```
 
-`--follow` takes one or more addresses of other nodes, separated by commas. The node needs a single honest one among them: a false block fails the check and is not accepted. Plain HTTP is fine for the same reason.
+`--follow` takes one or more addresses of other nodes, separated by commas. The node needs a single honest one among them: a false block fails the check and is not accepted. Plain `http://` addresses work too, for the same reason. With `https://` the certificate is always checked.
 
 The RPC listens on `127.0.0.1:8645`. Change it with `--rpc`. Do not expose it to the internet without a proxy that limits requests.
 

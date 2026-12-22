@@ -14,7 +14,7 @@ We would rather state this plainly than have you find out.
 | Consensus | Proof of Authority with one validator | BFT, more than 2/3 of 4 validators |
 | Who runs them | the Abium team | the Abium team, all four on one server |
 | Changing the validators | only with a new version, see below | by votes of the validators, 7 days in advance |
-| Software | branch [`mainnet`](../../tree/mainnet), 0.1.3 | branch `master`, 0.5.0 |
+| Software | branch [`mainnet`](../../tree/mainnet), 0.1.3 | branch `master`, 0.5.1 |
 | Supply | 21,000,000 ABM, allocated to one team address in genesis | 1,000,000 test ABM without value |
 
 - Mainnet is **not decentralized yet**. You trust one validator to stay online, not to censor transfers and not to rewrite recent blocks. It cannot move your ABM.
@@ -38,7 +38,7 @@ git clone https://github.com/AbiumFund/abium-chain && cd abium-chain
 cargo build --release
 
 # a full node of the testnet: downloads every block and checks it, needs no key
-./target/release/abium run --data ./data --genesis networks/testnet.json --follow http://abiumhub.ru/testnet/rpc
+./target/release/abium run --data ./data --genesis networks/testnet.json --follow https://abiumhub.ru/testnet/rpc
 
 # in another terminal
 ./target/release/abium status

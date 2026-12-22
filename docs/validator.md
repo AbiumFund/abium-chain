@@ -42,7 +42,7 @@ The goal for the testnet is 7 validators with at most one of them run by Abium. 
   --key validator.json --pass-file pass.txt \
   --listen 0.0.0.0:7001 \
   --peers host-a:7001,host-b:7001,host-c:7001 \
-  --follow http://abiumhub.ru/testnet/rpc
+  --follow https://abiumhub.ru/testnet/rpc
 ```
 
 The others add your address to their `--peers`. `--follow` is only needed until you are a validator, and it does no harm later.

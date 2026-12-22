@@ -8,7 +8,7 @@ ignore = [
 ]
 
 [licenses]
-allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Unlicense"]
+allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "CC0-1.0", "Unicode-3.0", "Unlicense", "ISC", "CDLA-Permissive-2.0"]
 
 [bans]
 multiple-versions = "allow"

@@ -1,31 +1,41 @@
-//! Minimal JSON-RPC client over plain HTTP. Used by the command line and by full nodes that follow the network.
+//! Minimal JSON-RPC client over HTTP and HTTPS. Used by the command line and by full nodes that follow the network.
 //!
-//! There is no TLS on purpose: nothing received here is trusted. Blocks carry the signatures of the validators and are
-//! fully verified, and transactions are signed by their senders.
+//! Nothing received here is trusted, with or without encryption: blocks carry the signatures of the validators and are
+//! fully verified, and transactions are signed by their senders. HTTPS hides what a node asks for and lets the command
+//! line rely on the answers of a server it knows. Certificates are always checked, there is no switch to turn that off.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Upper limit for one response.
 const MAX_RESPONSE: u64 = 32 << 20;
 
 pub fn call(url: &str, method: &str, params: Value) -> Result<Value, String> {
-    let rest = url.strip_prefix("http://").ok_or("only http:// addresses are supported")?;
+    let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(r), _) => (true, r),
+        (_, Some(r)) => (false, r),
+        _ => return Err("the address must start with https:// or http://".into()),
+    };
     let (host, path) = match rest.split_once('/') {
         Some((h, p)) => (h, format!("/{p}")),
         None => (rest, "/".into()),
     };
-    let target = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
+    let target = if host.contains(':') { host.to_string() } else { format!("{host}:{}", if tls { 443 } else { 80 }) };
     let addr = target.to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("{host}: {e}"))?;
+    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("{host}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(15))).ok();
     s.set_write_timeout(Some(Duration::from_secs(15))).ok();
-    write!(s, "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: abium/{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        env!("CARGO_PKG_VERSION"), body.len()).map_err(|e| e.to_string())?;
-    let (status, body) = read_response(s).map_err(|e| format!("{host}: {e}"))?;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: abium/{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        env!("CARGO_PKG_VERSION"),
+        body.len()
+    );
+    let answer = if tls { exchange(encrypt(s, target.rsplit_once(':').map_or(host, |(h, _)| h))?, &request) } else { exchange(s, &request) };
+    let (status, body) = answer.map_err(|e| format!("{host}: {e}"))?;
     if status != "200" {
         return Err(format!("{host}: HTTP {status}"));
     }
@@ -34,6 +44,35 @@ pub fn call(url: &str, method: &str, params: Value) -> Result<Value, String> {
         Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
         None => Ok(v["result"].clone()),
     }
+}
+
+fn exchange(mut s: impl Read + Write, request: &str) -> std::io::Result<(String, Vec<u8>)> {
+    s.write_all(request.as_bytes())?;
+    s.flush()?;
+    read_response(s)
+}
+
+/// TLS with the root certificates of Mozilla that are built into the binary.
+///
+/// `ring` is marked as deprecated because it has no post-quantum key exchange. That protects secrets recorded today from
+/// being read later, and there are none here: blocks and transactions are public. The other provider needs a C toolchain.
+#[allow(deprecated)]
+fn encrypt(s: TcpStream, host: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let versions = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()));
+        Arc::new(
+            versions
+                .with_safe_default_protocol_versions()
+                .expect("ring supports TLS 1.2 and 1.3")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    });
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| format!("{host}: not a valid host name"))?;
+    let c = rustls::ClientConnection::new(config.clone(), name).map_err(|e| format!("{host}: {e}"))?;
+    Ok(rustls::StreamOwned::new(c, s))
 }
 
 /// Status code and body. Does not wait for the connection to close: some proxies do that seconds later.
@@ -91,6 +130,29 @@ fn read_response(s: impl Read) -> std::io::Result<(String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_need_a_known_scheme() {
+        for url in ["abiumhub.ru/rpc", "ftp://abiumhub.ru", "", "https:/abiumhub.ru"] {
+            assert!(call(url, "abm_status", json!([])).unwrap_err().contains("must start with"), "{url}");
+        }
+    }
+
+    /// A server that does not speak TLS must be an error, never a silent step back to plain HTTP.
+    #[test]
+    fn https_never_falls_back_to_http() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut first = [0u8; 1];
+            s.read_exact(&mut first).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\": 1}").ok();
+            first[0]
+        });
+        assert!(call(&format!("https://localhost:{port}/"), "abm_status", json!([])).is_err());
+        assert_eq!(t.join().unwrap(), 22, "the first byte is a TLS handshake, not a request in the clear");
+    }
 
     #[test]
     fn response_ends_at_its_length() {
