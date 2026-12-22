@@ -61,6 +61,8 @@ impl Address {
     pub fn parse(s: &str) -> Result<Self, &'static str> {
         let body = s.trim().strip_prefix(PREFIX).ok_or("адрес должен начинаться с abm1")?;
         if body.len() != 32 + CHECK_LEN { return Err("неверная длина адреса"); }
+        // cutting text in the middle of a character would stop the node
+        if !body.is_ascii() { return Err("недопустимые символы в адресе"); }
         let (data, check) = body.split_at(32);
         let bytes = b32_decode(data, 20).ok_or("недопустимые символы в адресе")?;
         if checksum(&bytes) != check { return Err("контрольная сумма адреса не сходится — опечатка?"); }
@@ -108,6 +110,13 @@ impl Drop for Keypair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_text_from_strangers_never_panics() {
+        for n in 0..=40 { for tail in ["я", "€", "😀", "\u{fffd}"] {
+            let s = format!("abm1{}{tail}", "a".repeat(n));
+            for pad in 0..8 { assert!(Address::parse(&format!("{s}{}", "a".repeat(pad))).is_err()); }
+        } }
+    }
     #[test]
     fn address_roundtrip_and_checksum() {
         let k = Keypair::generate();

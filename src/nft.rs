@@ -6,12 +6,14 @@
 //!
 //! An edition is one picture in many numbered copies. New copies come from the creator at one price, in order: 1, 2, 3
 //! and so on. From then on every copy has its own owner and its own price. How many there can be is fixed at issue.
+//!
+//! A creator can seal their address. It is final: no new works, no other price for new copies and no free ones, for ever.
 
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Address, Hash};
 use crate::state::TxError;
 use crate::types::{merkle_root, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const NAME_MAX: usize = 64;
@@ -38,6 +40,8 @@ pub enum NftOp {
     BuyCopy { id: Hash, serial: u32 },
     /// Give your own copy to `to`. `serial` 0: the creator hands out the next new copy, to themselves as well.
     GiveCopy { id: Hash, serial: u32 },
+    /// Give up every right of a creator, for all editions of the sender at once. New copies stay on sale at the price they have now.
+    Seal,
 }
 
 impl NftOp {
@@ -51,6 +55,7 @@ impl NftOp {
             NftOp::ListCopy { id, serial, price } => { w.u8(6).fixed(id).u32(*serial).u128(*price); }
             NftOp::BuyCopy { id, serial } => { w.u8(7).fixed(id).u32(*serial); }
             NftOp::GiveCopy { id, serial } => { w.u8(8).fixed(id).u32(*serial); }
+            NftOp::Seal => { w.u8(9); }
         }
     }
     pub fn read(r: &mut Reader) -> Result<Self, DecodeError> {
@@ -67,6 +72,7 @@ impl NftOp {
             6 => NftOp::ListCopy { id: r.fixed()?, serial: r.u32()?, price: r.u128()? },
             7 => NftOp::BuyCopy { id: r.fixed()?, serial: r.u32()? },
             8 => NftOp::GiveCopy { id: r.fixed()?, serial: r.u32()? },
+            9 => NftOp::Seal,
             _ => return Err(DecodeError("unknown NFT action")),
         })
     }
@@ -77,14 +83,16 @@ impl NftOp {
             NftOp::List { .. } | NftOp::ListCopy { .. } => "list",
             NftOp::Buy { .. } | NftOp::BuyCopy { .. } => "buy",
             NftOp::Give { .. } | NftOp::GiveCopy { .. } => "give",
+            NftOp::Seal => "seal",
         }
     }
-    /// The item this action is about.
+    /// The item this action is about. Sealing is about the creator, not about one item: its id is all zeros.
     pub fn id(&self, sender: &Address) -> Hash {
         match self {
             NftOp::Mint { content, .. } | NftOp::Edition { content, .. } => item_id(sender, content),
             NftOp::List { id, .. } | NftOp::Buy { id } | NftOp::Give { id } => *id,
             NftOp::ListCopy { id, .. } | NftOp::BuyCopy { id, .. } | NftOp::GiveCopy { id, .. } => *id,
+            NftOp::Seal => [0; 32],
         }
     }
     /// The number of the copy the transaction names. 0 means the edition itself, None means the action is not about copies.
@@ -154,9 +162,9 @@ impl Edition {
     }
 }
 
-/// Every item and every edition of the network, ordered by id.
+/// Every item and every edition of the network, ordered by id, and the creators that have sealed themselves.
 #[derive(Clone, Default)]
-pub struct Items { single: BTreeMap<Hash, Item>, editions: BTreeMap<Hash, Edition> }
+pub struct Items { single: BTreeMap<Hash, Item>, editions: BTreeMap<Hash, Edition>, sealed: BTreeSet<Address> }
 
 const fn err(s: &'static str) -> TxError { TxError::Nft(s) }
 
@@ -168,6 +176,7 @@ impl Items {
     pub fn edition(&self, id: &Hash) -> Option<&Edition> { self.editions.get(id) }
     pub fn iter(&self) -> impl Iterator<Item = (&Hash, &Item)> { self.single.iter() }
     pub fn editions(&self) -> impl Iterator<Item = (&Hash, &Edition)> { self.editions.iter() }
+    pub fn is_sealed(&self, creator: &Address) -> bool { self.sealed.contains(creator) }
     pub fn name(&self, id: &Hash) -> Option<&str> { self.get(id).map(|i| i.name.as_str()).or_else(|| self.edition(id).map(|e| e.name.as_str())) }
 
     /// Checks the action of a transaction without changing anything. Transactions without an action always pass.
@@ -177,12 +186,14 @@ impl Items {
         let item = |id: &Hash| self.single.get(id).ok_or(err("this NFT does not exist"));
         let edition = |id: &Hash| self.editions.get(id).ok_or(err("this NFT does not exist"));
         let copy = |id: &Hash, n: u32| edition(id)?.copy(n).ok_or(err("this copy does not exist"));
+        let open = || if self.is_sealed(&me) { Err(err("this creator is sealed: nothing can be changed any more")) } else { Ok(()) };
         let left = |e: &Edition| if e.sold() < e.supply { Ok(()) } else { Err(err("all copies of this NFT are sold")) };
         // an action that pays nobody names the sender as recipient and moves no ABM: one action has one encoding
         let quiet = || if t.to != me || t.amount != 0 { Err(err("this NFT action cannot carry a payment")) } else { Ok(()) };
         match op {
             NftOp::Mint { name, .. } | NftOp::Edition { name, .. } => {
                 quiet()?;
+                open()?;
                 if name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control) { return Err(err("invalid NFT name")); }
                 let id = op.id(&me);
                 if self.editions.contains_key(&id) { return Err(err("this NFT has already been issued")); }
@@ -212,6 +223,7 @@ impl Items {
             NftOp::ListCopy { id, serial, .. } => {
                 quiet()?;
                 if (if *serial == 0 { edition(id)?.creator } else { copy(id, *serial)?.owner }) != me { return Err(err("this NFT belongs to someone else")); }
+                if *serial == 0 { open()?; }
             }
             NftOp::BuyCopy { id, serial } => {
                 let (seller, price) = if *serial == 0 {
@@ -231,11 +243,17 @@ impl Items {
                 if *serial == 0 {
                     let e = edition(id)?;
                     if e.creator != me { return Err(err("this NFT belongs to someone else")); }
+                    open()?;
                     left(e)?;
                 } else {
                     if copy(id, *serial)?.owner != me { return Err(err("this NFT belongs to someone else")); }
                     if t.to == me { return Err(err("this NFT is already yours")); }
                 }
+            }
+            NftOp::Seal => {
+                quiet()?;
+                open()?;
+                if !self.editions.values().any(|e| e.creator == me) { return Err(err("this address has not issued an edition")); }
             }
         }
         Ok(())
@@ -265,6 +283,7 @@ impl Items {
             NftOp::GiveCopy { serial, .. } => if let Some(e) = self.editions.get_mut(&id) {
                 if *serial == 0 { e.add(t.to) } else { e.set(*serial, Copy { owner: t.to, price: 0 }) }
             },
+            NftOp::Seal => { self.sealed.insert(me); }
         }
     }
 
@@ -278,7 +297,12 @@ impl Items {
         if self.editions.is_empty() { return single; }
         let mut w = Writer::new();
         w.fixed(&single).fixed(&merkle_root(&self.editions.iter().map(|(id, e)| e.root(id)).collect::<Vec<_>>()));
-        hash("nfts", &w.finish())
+        let all = hash("nfts", &w.finish());
+        // without sealed creators the root is the same as before sealing existed
+        if self.sealed.is_empty() { return all; }
+        let mut w = Writer::new();
+        w.fixed(&all).fixed(&merkle_root(&self.sealed.iter().map(|a| hash("nft-sealed", &a.0)).collect::<Vec<_>>()));
+        hash("nfts-sealed", &w.finish())
     }
 }
 
@@ -448,6 +472,40 @@ mod tests {
         assert_eq!(w.run(&b, a.address(), UNIT, NftOp::BuyCopy { id: item_id(&a.address(), &[2; 32]), serial: 0 }), Err(err("this NFT does not exist")));
         for n in [0, SUPPLY_MAX + 1] { assert!(w.run(&a, a.address(), 0, edition(3, 1, n)).is_err()); }
         assert!(w.run(&a, a.address(), 1, edition(3, 1, 5)).is_err());
+    }
+
+    #[test]
+    fn a_sealed_creator_has_no_power_left() {
+        let (a, b, c) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let mut w = World::new(&[&a, &b, &c]);
+        let id = item_id(&a.address(), &[1; 32]);
+        assert_eq!(w.run(&a, a.address(), 0, NftOp::Seal), Err(err("this address has not issued an edition")));
+        w.run(&a, a.address(), 0, edition(1, 5 * UNIT, 3)).unwrap();
+        w.run(&a, a.address(), 0, NftOp::GiveCopy { id, serial: 0 }).unwrap();
+        // sealing moves no ABM and names nobody else
+        assert!(w.run(&a, b.address(), 0, NftOp::Seal).is_err() && w.run(&a, a.address(), 1, NftOp::Seal).is_err());
+        let before = w.s.root();
+        w.run(&a, a.address(), 0, NftOp::Seal).unwrap();
+        assert!(w.s.nfts().is_sealed(&a.address()) && !w.s.nfts().is_sealed(&b.address()));
+        assert_ne!(w.s.root(), before);
+
+        // no new works, no other price, no free copies, no way back
+        let no = Err(err("this creator is sealed: nothing can be changed any more"));
+        assert_eq!(w.run(&a, a.address(), 0, edition(2, 1, 5)), no);
+        assert_eq!(w.run(&a, a.address(), 0, mint(3, 1)), no);
+        for price in [0, 1, 500 * UNIT] { assert_eq!(w.run(&a, a.address(), 0, NftOp::ListCopy { id, serial: 0, price }), no); }
+        assert_eq!(w.run(&a, b.address(), 0, NftOp::GiveCopy { id, serial: 0 }), no);
+        assert_eq!(w.run(&a, a.address(), 0, NftOp::Seal), no);
+
+        // the sale goes on at the same price, and owners of copies are not affected
+        w.run(&b, a.address(), 5 * UNIT, NftOp::BuyCopy { id, serial: 0 }).unwrap();
+        w.run(&b, b.address(), 0, NftOp::ListCopy { id, serial: 2, price: 9 * UNIT }).unwrap();
+        w.run(&c, b.address(), 9 * UNIT, NftOp::BuyCopy { id, serial: 2 }).unwrap();
+        w.run(&a, a.address(), 0, NftOp::ListCopy { id, serial: 1, price: UNIT }).unwrap();
+        w.run(&a, c.address(), 0, NftOp::GiveCopy { id, serial: 1 }).unwrap();
+        // other creators are free
+        w.run(&b, b.address(), 0, edition(1, 1, 5)).unwrap();
+        assert_eq!(w.s.nfts().edition(&id).unwrap().price, 5 * UNIT);
     }
 
     /// An unsold item can become an edition under the same id, a sold one stays the only one.

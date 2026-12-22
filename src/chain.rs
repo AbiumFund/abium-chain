@@ -256,7 +256,7 @@ impl Chain {
             let (from, to) = (t.tx.sender(), t.tx.to);
             self.by_address.entry(from).or_default().push(loc);
             if to != from { self.by_address.entry(to).or_default().push(loc); }
-            if let Some(op) = &t.tx.nft {
+            if let Some(op) = t.tx.nft.as_ref().filter(|op| **op != crate::nft::NftOp::Seal) {
                 let id = op.id(&from);
                 self.by_nft.entry((id, 0)).or_default().push(loc);
                 let serial = if op.is_new_copy() { let n = self.new_copies.entry(id).or_default(); *n += 1; *n } else { op.serial().unwrap_or(0) };

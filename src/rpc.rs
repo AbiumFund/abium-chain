@@ -4,7 +4,7 @@
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash};
-use crate::nft::{Copy, Edition, Item, NftOp};
+use crate::nft::{Copy, Edition, Item, Items, NftOp};
 use crate::types::{fmt_abm, Block, SignedTx};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,9 +43,11 @@ fn nft_json(id: &Hash, i: &Item) -> Value {
         "price": i.price.to_string(), "priceAbm": fmt_abm(i.price), "forSale": i.price > 0 })
 }
 /// Тираж целиком. Пока есть новые копии, его цена — это цена следующей.
-fn edition_json(id: &Hash, e: &Edition) -> Value {
+fn edition_json(id: &Hash, e: &Edition, all: &Items) -> Value {
     json!({ "id": to_hex(id), "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": e.creator.to_string(),
-        "price": e.price.to_string(), "priceAbm": fmt_abm(e.price), "forSale": e.price > 0 && e.sold() < e.supply, "supply": e.supply, "sold": e.sold() })
+        "price": e.price.to_string(), "priceAbm": fmt_abm(e.price), "forSale": e.price > 0 && e.sold() < e.supply, "supply": e.supply, "sold": e.sold(),
+        // a sealed creator can never change the price, give copies away or issue anything else
+        "sealed": all.is_sealed(&e.creator) })
 }
 fn copy_json(id: &Hash, e: &Edition, serial: u32, c: &Copy) -> Value {
     json!({ "id": to_hex(id), "serial": serial, "supply": e.supply, "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": c.owner.to_string(),
@@ -63,12 +65,12 @@ fn op_json(t: &SignedTx, c: &Chain) -> Value {
     let price = match op {
         NftOp::Mint { price, .. } | NftOp::Edition { price, .. } | NftOp::List { price, .. } | NftOp::ListCopy { price, .. } => *price,
         NftOp::Buy { .. } | NftOp::BuyCopy { .. } => t.tx.amount,
-        NftOp::Give { .. } | NftOp::GiveCopy { .. } => 0,
+        NftOp::Give { .. } | NftOp::GiveCopy { .. } | NftOp::Seal => 0,
     };
     // новая копия получает номер в блоке, до этого его нет
     let serial = c.copy_of(&t.id()).or(op.serial().filter(|n| *n > 0));
     let supply = match op { NftOp::Edition { supply, .. } => Some(*supply), _ => c.state.nfts().edition(&id).map(|e| e.supply) };
-    json!({ "action": op.kind(), "id": to_hex(&id), "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
+    json!({ "action": op.kind(), "id": if *op == NftOp::Seal { Value::Null } else { json!(to_hex(&id)) }, "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
 }
 
 pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
@@ -228,7 +230,7 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
             let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
             let (n, all) = (num_param(p.get(1), 0, u32::MAX as u64) as u32, c.state.nfts());
             Ok(match (all.edition(&id), n) {
-                (Some(e), 0) => edition_json(&id, e),
+                (Some(e), 0) => edition_json(&id, e, all),
                 (Some(e), n) => e.copy(n).map_or(Value::Null, |k| copy_json(&id, e, n, k)),
                 (None, _) => all.get(&id).map_or(Value::Null, |i| nft_json(&id, i)),
             })
@@ -250,7 +252,7 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
                 if own { rows.extend(e.copies().filter(|(_, k)| k.owner == a).map(|(n, k)| Row::One(id, e, n, k))); }
                 else if e.creator == a { rows.push(Row::Whole(id, e)); }
             }
-            Ok(page(p, rows, |r| match r { Row::Single(id, i) => nft_json(id, i), Row::Whole(id, e) => edition_json(id, e), Row::One(id, e, n, k) => copy_json(id, e, *n, k) }))
+            Ok(page(p, rows, |r| match r { Row::Single(id, i) => nft_json(id, i), Row::Whole(id, e) => edition_json(id, e, all), Row::One(id, e, n, k) => copy_json(id, e, *n, k) }))
         }
         "abm_nftHistory" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
