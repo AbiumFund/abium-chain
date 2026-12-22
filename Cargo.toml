@@ -1,6 +1,6 @@
 [package]
 name = "abium-chain"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Node that runs Abium mainnet: one validator, no voting"
 license = "Apache-2.0"

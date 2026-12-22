@@ -4,7 +4,7 @@
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash};
-use crate::nft::{Item, NftOp};
+use crate::nft::{Copy, Edition, Item, NftOp};
 use crate::types::{fmt_abm, Block, SignedTx};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -42,18 +42,33 @@ fn nft_json(id: &Hash, i: &Item) -> Value {
     json!({ "id": to_hex(id), "name": i.name, "content": to_hex(&i.content), "creator": i.creator.to_string(), "owner": i.owner.to_string(),
         "price": i.price.to_string(), "priceAbm": fmt_abm(i.price), "forSale": i.price > 0 })
 }
-/// Подходящие NFT по порядку id: не больше `limit` после пропуска `offset`, и сколько их всего.
-fn nft_list(c: &Chain, p: &[Value], by: impl Fn(&Item) -> bool) -> Value {
+/// Тираж целиком. Пока есть новые копии, его цена — это цена следующей.
+fn edition_json(id: &Hash, e: &Edition) -> Value {
+    json!({ "id": to_hex(id), "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": e.creator.to_string(),
+        "price": e.price.to_string(), "priceAbm": fmt_abm(e.price), "forSale": e.price > 0 && e.sold() < e.supply, "supply": e.supply, "sold": e.sold() })
+}
+fn copy_json(id: &Hash, e: &Edition, serial: u32, c: &Copy) -> Value {
+    json!({ "id": to_hex(id), "serial": serial, "supply": e.supply, "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": c.owner.to_string(),
+        "price": c.price.to_string(), "priceAbm": fmt_abm(c.price), "forSale": c.price > 0 })
+}
+/// Страница списка: не больше `limit` после пропуска `offset`, и сколько всего.
+fn page<T>(p: &[Value], all: Vec<T>, show: impl Fn(&T) -> Value) -> Value {
     let (limit, offset) = (num_param(p.get(1), 50, 200) as usize, num_param(p.get(2), 0, 10_000_000) as usize);
-    let all: Vec<_> = c.state.nfts().iter().filter(|(_, i)| by(i)).collect();
-    json!({ "total": all.len(), "items": all.iter().skip(offset).take(limit).map(|(id, i)| nft_json(id, i)).collect::<Vec<_>>() })
+    json!({ "total": all.len(), "items": all.iter().skip(offset).take(limit).map(show).collect::<Vec<_>>() })
 }
 fn op_json(t: &SignedTx, c: &Chain) -> Value {
     let Some(op) = &t.tx.nft else { return Value::Null };
     let id = op.id(&t.tx.sender());
-    let name = match op { NftOp::Mint { name, .. } => Some(name.clone()), _ => c.state.nfts().get(&id).map(|i| i.name.clone()) };
-    let price = match op { NftOp::Mint { price, .. } | NftOp::List { price, .. } => *price, NftOp::Buy { .. } => t.tx.amount, NftOp::Give { .. } => 0 };
-    json!({ "action": op.kind(), "id": to_hex(&id), "name": name, "priceAbm": fmt_abm(price) })
+    let name = match op { NftOp::Mint { name, .. } | NftOp::Edition { name, .. } => Some(name.as_str()), _ => c.state.nfts().name(&id) };
+    let price = match op {
+        NftOp::Mint { price, .. } | NftOp::Edition { price, .. } | NftOp::List { price, .. } | NftOp::ListCopy { price, .. } => *price,
+        NftOp::Buy { .. } | NftOp::BuyCopy { .. } => t.tx.amount,
+        NftOp::Give { .. } | NftOp::GiveCopy { .. } => 0,
+    };
+    // новая копия получает номер в блоке, до этого его нет
+    let serial = c.copy_of(&t.id()).or(op.serial().filter(|n| *n > 0));
+    let supply = match op { NftOp::Edition { supply, .. } => Some(*supply), _ => c.state.nfts().edition(&id).map(|e| e.supply) };
+    json!({ "action": op.kind(), "id": to_hex(&id), "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
 }
 
 pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
@@ -106,7 +121,7 @@ fn status(c: &Chain) -> Value {
         "chainId": c.genesis.chain_id, "name": c.genesis.name, "symbol": c.genesis.symbol,
         "height": h, "headHash": to_hex(&head.hash), "headTimestamp": head.timestamp_ms,
         "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
-        "accounts": c.state.accounts(), "nfts": c.state.nfts().len(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
+        "accounts": c.state.accounts(), "nfts": c.state.nfts().len(), "nftCopies": c.state.nfts().editions().map(|(_, e)| e.sold() as u64).sum::<u64>(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
         "minFee": c.suggested_fee().to_string(), "minFeeAbm": fmt_abm(c.suggested_fee()),
         // комиссия зависит от загрузки: сейчас / минимум сети / во сколько раз выше минимума / загрузка за минуту в % от цели
         "nextFeeAbm": fmt_abm(c.next_fee()), "floorFeeAbm": fmt_abm(c.min_fee), "feeRatio": c.next_fee() as f64 / c.min_fee.max(1) as f64,
@@ -211,15 +226,35 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         }
         "abm_getNft" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
-            Ok(c.state.nfts().get(&id).map_or(Value::Null, |i| nft_json(&id, i)))
+            let (n, all) = (num_param(p.get(1), 0, u32::MAX as u64) as u32, c.state.nfts());
+            Ok(match (all.edition(&id), n) {
+                (Some(e), 0) => edition_json(&id, e),
+                (Some(e), n) => e.copy(n).map_or(Value::Null, |k| copy_json(&id, e, n, k)),
+                (None, _) => all.get(&id).map_or(Value::Null, |i| nft_json(&id, i)),
+            })
+        }
+        // Копии тиража, которые продают их владельцы, сначала дешёвые
+        "abm_nftOffers" => {
+            let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
+            let Some(e) = c.state.nfts().edition(&id) else { return Ok(json!({ "total": 0, "items": [] })) };
+            let mut on: Vec<_> = e.copies().filter(|(_, k)| k.price > 0).collect();
+            on.sort_by_key(|(n, k)| (k.price, *n));
+            Ok(page(p, on, |(n, k)| copy_json(&id, e, *n, k)))
         }
         "abm_nftsByOwner" | "abm_nftsByCreator" => {
             let a = addr_param(p.first().ok_or_else(|| invalid("ожидается адрес"))?)?;
-            Ok(if method == "abm_nftsByOwner" { nft_list(&c, p, |i| i.owner == a) } else { nft_list(&c, p, |i| i.creator == a) })
+            enum Row<'a> { Single(&'a Hash, &'a Item), Whole(&'a Hash, &'a Edition), One(&'a Hash, &'a Edition, u32, &'a Copy) }
+            let (own, all) = (method == "abm_nftsByOwner", c.state.nfts());
+            let mut rows: Vec<Row> = all.iter().filter(|(_, i)| if own { i.owner == a } else { i.creator == a }).map(|(id, i)| Row::Single(id, i)).collect();
+            for (id, e) in all.editions() {
+                if own { rows.extend(e.copies().filter(|(_, k)| k.owner == a).map(|(n, k)| Row::One(id, e, n, k))); }
+                else if e.creator == a { rows.push(Row::Whole(id, e)); }
+            }
+            Ok(page(p, rows, |r| match r { Row::Single(id, i) => nft_json(id, i), Row::Whole(id, e) => edition_json(id, e), Row::One(id, e, n, k) => copy_json(id, e, *n, k) }))
         }
         "abm_nftHistory" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
-            Ok(json!(c.nft_txs(&id, num_param(p.get(1), 20, 100) as usize).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
+            Ok(json!(c.nft_txs(&id, num_param(p.get(2), 0, u32::MAX as u64) as u32, num_param(p.get(1), 20, 100) as usize).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
         }
         "abm_validateAddress" => Ok(json!(p.first().and_then(|v| v.as_str()).map(|s| Address::parse(s).is_ok()).unwrap_or(false))),
         "abm_sendTx" => {
