@@ -1,0 +1,20 @@
+# Full node without a key. Paths: /opt/abium/abium (binary), /opt/abium/testnet.json (genesis), /var/lib/abium (data).
+[Unit]
+Description=Abium full node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=abium
+ExecStart=/opt/abium/abium run --data /var/lib/abium --genesis /opt/abium/testnet.json --follow http://abiumhub.ru/testnet/rpc --rpc 127.0.0.1:8645
+Restart=always
+RestartSec=5
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

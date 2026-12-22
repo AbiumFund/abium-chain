@@ -1,4 +1,4 @@
-//! Очередь неподтверждённых транзакций: по отправителю и nonce, выбор в блок — по комиссии.
+//! Queue of unconfirmed transactions, ordered by sender and nonce. Blocks take the highest fees first.
 
 use crate::crypto::{Address, Hash};
 use crate::state::State;
@@ -8,49 +8,82 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 pub const MAX_TOTAL: usize = 20_000;
 pub const MAX_PER_SENDER: usize = 64;
 
-#[derive(Default)]
 pub struct Mempool {
     by_id: HashMap<Hash, SignedTx>,
     by_sender: HashMap<Address, BTreeMap<u64, Hash>>,
+    /// Accepted since the last `take_fresh`: the network layer relays these once.
+    fresh: Vec<Hash>,
+    cap: usize,
+}
+
+impl Default for Mempool {
+    fn default() -> Self {
+        Mempool { by_id: HashMap::new(), by_sender: HashMap::new(), fresh: Vec::new(), cap: MAX_TOTAL }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum PoolError { Duplicate, Full, SenderFull, NonceTooLow, NonceGap }
+pub enum PoolError { Duplicate, Full, SenderFull, NonceTooLow, NonceGap, Unfunded }
+
+/// Everything the transfer takes from the sender.
+fn cost(t: &SignedTx) -> u128 { t.tx.amount.saturating_add(t.tx.fee) }
 
 impl Mempool {
     pub fn len(&self) -> usize { self.by_id.len() }
     pub fn is_empty(&self) -> bool { self.by_id.is_empty() }
-    /// Все транзакции в очереди (для рассылки соседям).
-    pub fn txs(&self) -> impl Iterator<Item = &SignedTx> { self.by_id.values() }
     pub fn get(&self, id: &Hash) -> Option<&SignedTx> { self.by_id.get(id) }
     pub fn pending_nonce(&self, a: &Address, state: &State) -> u64 {
         let base = state.get(a).nonce;
         self.by_sender.get(a).and_then(|m| m.keys().next_back().map(|n| n + 1)).unwrap_or(base).max(base)
     }
+    /// Transactions accepted since the previous call that are still waiting.
+    pub fn take_fresh(&mut self) -> Vec<SignedTx> {
+        std::mem::take(&mut self.fresh).iter().filter_map(|id| self.by_id.get(id).cloned()).collect()
+    }
 
-    /// Добавить транзакцию. Замена с тем же nonce — только с большей комиссией.
+    /// Adds a transaction. The same nonce can be replaced only by a higher fee, and the sender must be able to pay
+    /// for everything already queued: otherwise unpayable transactions could occupy the queue for free.
     pub fn add(&mut self, tx: SignedTx, state: &State) -> Result<Hash, PoolError> {
         let id = tx.id();
         if self.by_id.contains_key(&id) { return Err(PoolError::Duplicate); }
-        let from = tx.tx.sender();
-        let base = state.get(&from).nonce;
-        if tx.tx.nonce < base { return Err(PoolError::NonceTooLow); }
-        let next = self.pending_nonce(&from, state);
-        let queue = self.by_sender.entry(from).or_default();
-        if let Some(old) = queue.get(&tx.tx.nonce).copied() {
-            if self.by_id[&old].tx.fee >= tx.tx.fee { return Err(PoolError::Duplicate); }
-            self.by_id.remove(&old);
-        } else {
-            if tx.tx.nonce > next { return Err(PoolError::NonceGap); }
-            if queue.len() >= MAX_PER_SENDER { return Err(PoolError::SenderFull); }
-            if self.by_id.len() >= MAX_TOTAL { return Err(PoolError::Full); }
+        let (from, nonce) = (tx.tx.sender(), tx.tx.nonce);
+        let acc = state.get(&from);
+        if nonce < acc.nonce { return Err(PoolError::NonceTooLow); }
+        let queue = self.by_sender.get(&from);
+        let old = queue.and_then(|q| q.get(&nonce)).copied();
+        match old {
+            Some(old) => if self.by_id[&old].tx.fee >= tx.tx.fee { return Err(PoolError::Duplicate); },
+            None => {
+                if nonce > self.pending_nonce(&from, state) { return Err(PoolError::NonceGap); }
+                if queue.is_some_and(|q| q.len() >= MAX_PER_SENDER) { return Err(PoolError::SenderFull); }
+            }
         }
-        queue.insert(tx.tx.nonce, id);
+        let queued = queue.into_iter().flatten().filter(|(n, _)| **n != nonce).fold(0u128, |s, (_, id)| s.saturating_add(cost(&self.by_id[id])));
+        if queued.saturating_add(cost(&tx)) > acc.balance { return Err(PoolError::Unfunded); }
+        match old {
+            Some(old) => { self.by_id.remove(&old); }
+            None => if self.by_id.len() >= self.cap { self.make_room(&from, tx.tx.fee)?; },
+        }
+        self.by_sender.entry(from).or_default().insert(nonce, id);
         self.by_id.insert(id, tx);
+        if self.fresh.len() < MAX_TOTAL { self.fresh.push(id); }
         Ok(id)
     }
 
-    /// До `limit` транзакций для блока: у каждого отправителя — подряд по nonce, между отправителями — по убыванию комиссии.
+    /// The queue is full: drop the cheapest last transaction of another sender if the new one pays more.
+    fn make_room(&mut self, from: &Address, fee: u128) -> Result<(), PoolError> {
+        let victim = self.by_sender.iter().filter(|(a, _)| *a != from)
+            .filter_map(|(a, q)| q.iter().next_back().map(|(n, id)| (self.by_id[id].tx.fee, *a, *n, *id))).min_by_key(|v| v.0);
+        let Some((_, a, n, id)) = victim.filter(|v| v.0 < fee) else { return Err(PoolError::Full) };
+        self.by_id.remove(&id);
+        if let Some(q) = self.by_sender.get_mut(&a) {
+            q.remove(&n);
+            if q.is_empty() { self.by_sender.remove(&a); }
+        }
+        Ok(())
+    }
+
+    /// Up to `limit` transactions for a block: in nonce order for each sender, highest fee first between senders.
     pub fn select(&self, state: &State, limit: usize) -> Vec<SignedTx> {
         let mut heads: BinaryHeap<(u128, Address, u64)> = BinaryHeap::new();
         for (addr, q) in &self.by_sender {
@@ -67,25 +100,26 @@ impl Mempool {
         out
     }
 
-    /// После блока: убрать вошедшие и устаревшие (nonce уже использован).
+    /// After a block: drop included transactions and everything the sender can no longer pay for.
     pub fn prune(&mut self, state: &State) {
         let by_id = &mut self.by_id;
         self.by_sender.retain(|addr, q| {
-            let n = state.get(addr).nonce;
-            let stale: Vec<u64> = q.range(..n).map(|(k, _)| *k).collect();
-            for k in stale { if let Some(id) = q.remove(&k) { by_id.remove(&id); } }
+            let acc = state.get(addr);
+            let mut spent = 0u128;
+            let mut broke = false;
+            q.retain(|n, id| {
+                let keep = *n >= acc.nonce && !broke && {
+                    spent = spent.saturating_add(cost(&by_id[id]));
+                    spent <= acc.balance
+                };
+                if !keep {
+                    broke |= *n >= acc.nonce;
+                    by_id.remove(id);
+                }
+                keep
+            });
             !q.is_empty()
         });
-    }
-
-    /// Убрать конкретную транзакцию (не прошла исполнение) и все её последующие nonce.
-    pub fn evict(&mut self, tx: &SignedTx) {
-        let from = tx.tx.sender();
-        if let Some(q) = self.by_sender.get_mut(&from) {
-            let drop: Vec<u64> = q.range(tx.tx.nonce..).map(|(k, _)| *k).collect();
-            for k in drop { if let Some(id) = q.remove(&k) { self.by_id.remove(&id); } }
-            if q.is_empty() { self.by_sender.remove(&from); }
-        }
     }
 }
 
@@ -95,25 +129,60 @@ mod tests {
     use crate::crypto::Keypair;
     use crate::types::{Transaction, UNIT};
 
+    fn mk(k: &Keypair, nonce: u64, amount: u128, fee: u128) -> SignedTx {
+        Transaction { chain_id: 1, nonce, from: k.public(), to: Address([9; 20]), amount, fee, memo: vec![], timestamp_ms: 0 }.sign(k)
+    }
+
     #[test]
     fn ordering_and_gaps() {
-        let (a, b, to) = (Keypair::generate(), Keypair::generate(), Keypair::generate().address());
+        let (a, b) = (Keypair::generate(), Keypair::generate());
         let mut s = State::default();
         s.credit(a.address(), 100 * UNIT).unwrap();
         s.credit(b.address(), 100 * UNIT).unwrap();
-        let mk = |k: &Keypair, nonce, fee| Transaction { chain_id: 1, nonce, from: k.public(), to, amount: 1, fee, memo: vec![], timestamp_ms: 0 }.sign(k);
         let mut p = Mempool::default();
-        assert_eq!(p.add(mk(&a, 1, 5), &s), Err(PoolError::NonceGap));
-        p.add(mk(&a, 0, 5), &s).unwrap();
-        p.add(mk(&a, 1, 50), &s).unwrap();
-        p.add(mk(&b, 0, 20), &s).unwrap();
-        assert_eq!(p.add(mk(&b, 0, 20), &s), Err(PoolError::Duplicate));
-        let sel = p.select(&s, 10);
-        // у b комиссия выше головы a, но a(1) идёт только после a(0)
-        let order: Vec<(Address, u64)> = sel.iter().map(|t| (t.tx.sender(), t.tx.nonce)).collect();
+        assert_eq!(p.add(mk(&a, 1, 1, 5), &s), Err(PoolError::NonceGap));
+        p.add(mk(&a, 0, 1, 5), &s).unwrap();
+        p.add(mk(&a, 1, 1, 50), &s).unwrap();
+        p.add(mk(&b, 0, 1, 20), &s).unwrap();
+        assert_eq!(p.add(mk(&b, 0, 1, 20), &s), Err(PoolError::Duplicate));
+        // b pays more than the head of a, and a(1) can only follow a(0)
+        let order: Vec<(Address, u64)> = p.select(&s, 10).iter().map(|t| (t.tx.sender(), t.tx.nonce)).collect();
         assert_eq!(order, vec![(b.address(), 0), (a.address(), 0), (a.address(), 1)]);
-        // замена с большей комиссией
-        p.add(mk(&b, 0, 99), &s).unwrap();
-        assert_eq!(p.len(), 3);
+        p.add(mk(&b, 0, 1, 99), &s).unwrap(); // replaced by a higher fee
+        assert_eq!((p.len(), p.take_fresh().len(), p.take_fresh().len()), (3, 3, 0));
+    }
+
+    #[test]
+    fn unpayable_transactions_do_not_stay() {
+        let a = Keypair::generate();
+        let mut s = State::default();
+        s.credit(a.address(), 100).unwrap();
+        let mut p = Mempool::default();
+        p.add(mk(&a, 0, 50, 10), &s).unwrap();
+        assert_eq!(p.add(mk(&a, 1, 50, 10), &s), Err(PoolError::Unfunded));
+        p.add(mk(&a, 1, 20, 10), &s).unwrap();
+        // the replacement must also fit together with the rest of the queue
+        assert_eq!(p.add(mk(&a, 0, 70, 11), &s), Err(PoolError::Unfunded));
+        // the balance shrank: only the affordable beginning of the queue stays
+        let mut poor = State::default();
+        poor.credit(a.address(), 65).unwrap();
+        p.prune(&poor);
+        assert_eq!((p.len(), p.pending_nonce(&a.address(), &poor)), (1, 1));
+        p.prune(&State::default());
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn a_full_queue_still_accepts_higher_fees() {
+        let ks: Vec<Keypair> = (0..4).map(|_| Keypair::generate()).collect();
+        let mut s = State::default();
+        for k in &ks { s.credit(k.address(), 1000).unwrap(); }
+        let mut p = Mempool { cap: 3, ..Mempool::default() };
+        p.add(mk(&ks[0], 0, 1, 10), &s).unwrap();
+        p.add(mk(&ks[0], 1, 1, 5), &s).unwrap();
+        p.add(mk(&ks[1], 0, 1, 20), &s).unwrap();
+        assert_eq!(p.add(mk(&ks[2], 0, 1, 5), &s), Err(PoolError::Full));
+        p.add(mk(&ks[2], 0, 1, 6), &s).unwrap(); // pushes out nonce 1 of the first sender, not its nonce 0
+        assert_eq!((p.len(), p.pending_nonce(&ks[0].address(), &s)), (3, 1));
     }
 }

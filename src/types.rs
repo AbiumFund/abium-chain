@@ -1,16 +1,20 @@
-//! Транзакции и блоки сети Abium — свой формат.
+//! Transactions and blocks of the Abium network.
 
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
 
-/// 1 ABM = 10^18 минимальных единиц.
+/// 1 ABM = 10^18 base units.
 pub const DECIMALS: u32 = 18;
 pub const UNIT: u128 = 10u128.pow(DECIMALS);
 pub const MEMO_MAX: usize = 256;
+/// Largest encoded transfer: fixed fields, memo with its length, signature.
+pub const MAX_TX_BYTES: usize = 1 + 4 + 8 + 32 + 20 + 16 + 16 + 2 + MEMO_MAX + 8 + 64;
+/// Consensus limit for the number of transfers in one block. Keeps the largest block below 5 MB.
+pub const MAX_BLOCK_TXS: u32 = 10_000;
 pub const TX_VERSION: u8 = 1;
 pub const BLOCK_VERSION: u8 = 2;
 
-/// Перевод ABM. Подписывается отправителем; адрес отправителя выводится из его открытого ключа.
+/// A transfer of ABM, signed by the sender. The sender's address follows from the public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
     pub chain_id: u32,
@@ -53,19 +57,19 @@ impl SignedTx {
         Ok(tx)
     }
     pub fn read(r: &mut Reader) -> Result<Self, DecodeError> {
-        if r.u8()? != TX_VERSION { return Err(DecodeError("неизвестная версия транзакции")); }
+        if r.u8()? != TX_VERSION { return Err(DecodeError("unknown transaction version")); }
         let tx = Transaction {
             chain_id: r.u32()?, nonce: r.u64()?, from: PublicKey(r.fixed()?), to: Address(r.fixed()?),
             amount: r.u128()?, fee: r.u128()?, memo: r.bytes(MEMO_MAX)?.to_vec(), timestamp_ms: r.u64()?,
         };
         Ok(SignedTx { tx, sig: r.fixed()? })
     }
-    /// Идентификатор транзакции — хеш всей подписанной записи.
+    /// Transaction id: the hash of the whole signed record.
     pub fn id(&self) -> Hash { hash("tx", &self.encode()) }
     pub fn verify_signature(&self) -> bool { self.tx.from.verify(&hash("tx-sign", &self.tx.signing_bytes()), &self.sig) }
 }
 
-/// Заголовок блока. Подписывается валидатором (Proof of Authority).
+/// Block header, signed by the validator that built the block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
     pub chain_id: u32,
@@ -86,15 +90,15 @@ impl Header {
         w.finish()
     }
     fn read(r: &mut Reader) -> Result<Self, DecodeError> {
-        if r.u8()? != BLOCK_VERSION { return Err(DecodeError("неизвестная версия блока")); }
+        if r.u8()? != BLOCK_VERSION { return Err(DecodeError("unknown block version")); }
         Ok(Header { chain_id: r.u32()?, height: r.u64()?, prev: r.fixed()?, timestamp_ms: r.u64()?, tx_root: r.fixed()?,
             state_root: r.fixed()?, tx_count: r.u32()?, proposer: PublicKey(r.fixed()?) })
     }
     pub fn hash(&self) -> Hash { hash("block", &self.encode()) }
 }
 
-/// Подтверждение блока валидатором (предкоммит в раунде `round`). Набор таких подписей — сертификат коммита:
-/// блок финален, когда их ≥ 2/3 валидаторов. Не входит в хеш блока, поэтому не меняет его идентификатор.
+/// A validator's precommit for a block in `round`. A set of them is the commit certificate: the block is final with
+/// more than two thirds of the validators. It is not part of the block hash and does not change the block's id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitSig { pub voter: PublicKey, pub round: u32, pub sig: [u8; 64] }
 
@@ -116,11 +120,11 @@ impl Block {
         let header = Header::read(&mut r)?;
         let sig = r.fixed()?;
         let n = r.varint()? as usize;
-        if n != header.tx_count as usize { return Err(DecodeError("число транзакций не совпадает с заголовком")); }
-        let mut txs = Vec::with_capacity(n.min(100_000));
-        for _ in 0..n { txs.push(SignedTx::decode(r.bytes(1 << 16)?)?); }
+        if n != header.tx_count as usize { return Err(DecodeError("the number of transactions does not match the header")); }
+        let mut txs = Vec::with_capacity(n.min(1024));
+        for _ in 0..n { txs.push(SignedTx::decode(r.bytes(MAX_TX_BYTES)?)?); }
         let m = r.varint()? as usize;
-        if m > 100_000 { return Err(DecodeError("слишком много подписей коммита")); }
+        if m > 1000 { return Err(DecodeError("too many commit signatures")); }
         let mut commit = Vec::with_capacity(m.min(1024));
         for _ in 0..m { commit.push(CommitSig { voter: PublicKey(r.fixed()?), round: r.u32()?, sig: r.fixed()? }); }
         r.end()?;
@@ -130,7 +134,7 @@ impl Block {
     pub fn sign_header(header: &Header, key: &Keypair) -> [u8; 64] { key.sign(&hash("block-sign", &header.encode())) }
 }
 
-/// Корень дерева Меркла (BLAKE3, листья и узлы в разных доменах; нечётный узел поднимается без изменений).
+/// Merkle root (BLAKE3, separate domains for leaves and nodes; an odd node moves up unchanged).
 pub fn merkle_root(leaves: &[Hash]) -> Hash {
     if leaves.is_empty() { return hash("merkle-empty", &[]); }
     let mut level: Vec<Hash> = leaves.iter().map(|l| hash("merkle-leaf", l)).collect();
@@ -142,7 +146,7 @@ pub fn merkle_root(leaves: &[Hash]) -> Hash {
     level[0]
 }
 
-/// Сумма в ABM текстом: 1.5 → «1.5», без потери точности.
+/// Amount in ABM as text: "1.5", without losing precision.
 pub fn fmt_abm(units: u128) -> String {
     let whole = units / UNIT;
     let frac = units % UNIT;
@@ -151,7 +155,7 @@ pub fn fmt_abm(units: u128) -> String {
     format!("{whole}.{}", f.trim_end_matches('0'))
 }
 
-/// «1.5» → минимальные единицы. Не больше 18 знаков после точки.
+/// "1.5" to base units. At most 18 digits after the point.
 pub fn parse_abm(s: &str) -> Option<u128> {
     let s = s.trim();
     let (w, f) = s.split_once('.').unwrap_or((s, ""));

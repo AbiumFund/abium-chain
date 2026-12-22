@@ -1,0 +1,39 @@
+# Internal security review, December 2026
+
+Before opening the code we reviewed the node ourselves. **This is not an independent audit.** We publish the results so that you know what was wrong, what was fixed and what remains.
+
+## Found and fixed
+
+| Severity | Problem | Fix |
+|---|---|---|
+| High | A request to `abm_txChart` with 0 days crashed the node. The method was reachable through the public RPC of mainnet | Mainnet was fixed on 22 December 2026. Its logs show no crash before that |
+| Critical | A commit certificate could combine votes from different rounds, which can make two blocks final at one height | All votes of a certificate must come from one round |
+| Critical | A restarted validator forgot what it had signed and could vote twice | A record is written to disk before every signature |
+| High | After a restart of all validators nobody could propose the locked block again, and the network stopped | The locked block is stored with its votes |
+| High | A dishonest validator that votes for several blocks could stop the network for good | Such votes count separately, each for its own block |
+| High | One lost message could stop a height | Current messages are repeated, and every step has a time limit |
+| High | A proposer could move the time of the chain far into the future | No votes for blocks more than 10 seconds ahead |
+| High | Anyone could connect to the port of a validator and send frames up to 64 MB | Handshake with proof of a validator key, smaller limits |
+| Medium | Unverified messages for future heights filled the memory | They are verified first and strictly limited |
+| Medium | Slow or endless HTTP requests occupied the RPC | One deadline for the whole request, limits for line and headers |
+| Medium | Transfers without funds could occupy the queue, and a full queue refused higher fees | The sender must cover everything queued; the cheapest transfer gives way |
+| Medium | Two nodes could open one data directory | The block file is locked |
+
+Problems in consensus and between validators never affected mainnet, which has a single validator and no such network.
+
+## How it was tested
+
+- 1,200 simulated networks of four validators with 20 % message loss, frequent restarts and, in two thirds of them, one dishonest validator: no fork and no halt. With the record of signatures switched off the same simulation does find forks.
+- A real network of five processes that are killed and restarted: `scripts/cluster-test.py`.
+- About 115,000 random RPC requests and 113,000 broken connections to the port of the validators during block production: no crash, no slowdown.
+
+## Known limitations
+
+- The set of validators is fixed in genesis. Changing it requires a new genesis.
+- There is no penalty for a dishonest validator yet. Its contradicting votes are ignored, not punished.
+- Accounts and indexes are kept in memory, and the state root is computed from all accounts for every block. This suits a small network and will need work as it grows.
+- Traffic between validators is not encrypted. An observer learns who talks to whom.
+- RPC requests and block production share one lock, so a public RPC should run on a full node and not on a validator.
+- Addresses have 160 bits. Finding two keys with one address takes about 2⁸⁰ operations; taking over an existing address takes 2¹⁶⁰.
+- Votes for "no block" are not bound to a network, so a validator key must not be used on two networks.
+- `crypto::pq` (ML-DSA-65) is an experiment. Transfers are not protected against quantum computers.

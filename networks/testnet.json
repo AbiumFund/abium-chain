@@ -1,0 +1,22 @@
+{
+  "chain_id": 7178,
+  "name": "Abium Testnet",
+  "symbol": "ABM",
+  "timestamp_ms": 1797887937131,
+  "block_time_ms": 1000,
+  "empty_block_ms": 10000,
+  "max_block_txs": 10000,
+  "min_fee": "0.0001",
+  "validators": [
+    "b3cad8d367fa69aa13c6139765315bb9eab5a0380fbdd2ebae4580fec689c10f",
+    "17a8a37a61c3b0e703b6f9bed348d70d8d166979bdd5944fbfd1e65881dae429",
+    "36f07716b90c94fa6e1653cb36709c30ce254425ee6c1c28fa3296dad5c45d36",
+    "dfd5c448764cde34ed68d5f5e8b03b66f64cb33c44da6128fe4d025bd9f27d20"
+  ],
+  "alloc": [
+    {
+      "address": "abm1y8zdm4e54nucth3ee7n9n80pjqs92x4tv70d4k",
+      "balance": "1000000"
+    }
+  ]
+}

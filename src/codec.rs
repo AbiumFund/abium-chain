@@ -1,13 +1,13 @@
-//! Собственное каноническое двоичное кодирование Abium.
-//! Одно значение — ровно одно представление: целые фиксированной длины (big-endian),
-//! байтовые строки — с длиной в виде varint (LEB128, без лишних нулей). Хеши и подписи считаются от этих байт.
+//! Abium's own canonical binary encoding.
+//! One value has exactly one representation: integers have a fixed length (big-endian),
+//! byte strings carry their length as a varint (LEB128 without extra zeros). Hashes and signatures cover these bytes.
 
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeError(pub &'static str);
 impl fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "ошибка декодирования: {}", self.0) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "decoding error: {}", self.0) }
 }
 impl std::error::Error for DecodeError {}
 
@@ -39,8 +39,8 @@ pub struct Reader<'a> { data: &'a [u8], pos: usize }
 impl<'a> Reader<'a> {
     pub fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        let end = self.pos.checked_add(n).ok_or(DecodeError("переполнение"))?;
-        if end > self.data.len() { return Err(DecodeError("данные обрываются")); }
+        let end = self.pos.checked_add(n).ok_or(DecodeError("overflow"))?;
+        if end > self.data.len() { return Err(DecodeError("data ends too early")); }
         let s = &self.data[self.pos..end];
         self.pos = end;
         Ok(s)
@@ -54,23 +54,23 @@ impl<'a> Reader<'a> {
         let mut v: u64 = 0;
         for i in 0..10 {
             let b = self.u8()?;
-            if i == 9 && b > 1 { return Err(DecodeError("varint слишком длинный")); }
+            if i == 9 && b > 1 { return Err(DecodeError("varint is too long")); }
             v |= u64::from(b & 0x7f) << (7 * i);
             if b & 0x80 == 0 {
-                // каноничность: последний байт не может быть нулём (кроме самого числа 0)
-                if b == 0 && i > 0 { return Err(DecodeError("varint с лишними нулями")); }
+                // canonical form: the last byte cannot be zero, except for the number 0 itself
+                if b == 0 && i > 0 { return Err(DecodeError("varint has extra zeros")); }
                 return Ok(v);
             }
         }
-        Err(DecodeError("varint слишком длинный"))
+        Err(DecodeError("varint is too long"))
     }
     pub fn bytes(&mut self, max: usize) -> Result<&'a [u8], DecodeError> {
         let n = self.varint()? as usize;
-        if n > max { return Err(DecodeError("поле длиннее допустимого")); }
+        if n > max { return Err(DecodeError("field is too long")); }
         self.take(n)
     }
     pub fn end(&self) -> Result<(), DecodeError> {
-        if self.pos == self.data.len() { Ok(()) } else { Err(DecodeError("лишние байты в конце")) }
+        if self.pos == self.data.len() { Ok(()) } else { Err(DecodeError("extra bytes at the end")) }
     }
 }
 
@@ -100,7 +100,7 @@ mod tests {
             assert_eq!(r.varint().unwrap(), v);
             r.end().unwrap();
         }
-        // 0x80 0x00 — тот же ноль, но не каноничный
+        // 0x80 0x00 is also zero, but not canonical
         assert!(Reader::new(&[0x80, 0x00]).varint().is_err());
     }
     #[test]

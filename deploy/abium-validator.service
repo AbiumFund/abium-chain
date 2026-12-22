@@ -1,0 +1,22 @@
+# Validator. The key password is passed as a systemd credential and is not visible in the process list.
+[Unit]
+Description=Abium validator
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+User=abium
+Group=abium
+ExecStart=/opt/abium/abium run --data /var/lib/abium --genesis /opt/abium/testnet.json --key /opt/abium/validator.json --listen 0.0.0.0:7001 --peers host-a:7001,host-b:7001,host-c:7001 --rpc 127.0.0.1:8645
+LoadCredential=abium-chain-keypass:/etc/abium/keypass
+Restart=always
+RestartSec=5
+MemoryMax=1G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/abium
+
+[Install]
+WantedBy=multi-user.target

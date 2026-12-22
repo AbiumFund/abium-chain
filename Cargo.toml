@@ -1,9 +1,11 @@
 [package]
 name = "abium-chain"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Нода сети Abium: собственный блокчейн — свои адреса, транзакции, блоки, хранилище, консенсус PoA и RPC"
-license = "UNLICENSED"
+description = "Node of the Abium network: an independent blockchain with its own addresses, blocks, consensus and RPC"
+license = "Apache-2.0"
+repository = "https://github.com/AbiumFund/abium-chain"
+rust-version = "1.89"
 publish = false
 
 [[bin]]

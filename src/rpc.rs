@@ -1,5 +1,5 @@
-//! JSON-RPC 2.0 поверх HTTP/1.1 — свой небольшой сервер на стандартной библиотеке.
-//! Методы abm_*: статус, блоки, транзакции, счета, отправка подписанной транзакции.
+//! JSON-RPC 2.0 over HTTP/1.1: a small server on the standard library.
+//! abm_* methods: status, blocks, transactions, accounts, sending a signed transaction.
 
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
@@ -11,13 +11,15 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Shared = Arc<Mutex<Chain>>;
 
 const MAX_BODY: usize = 512 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 const WORKERS: usize = 16;
+/// The whole request must arrive within this time, so slow senders cannot hold a worker.
+const REQUEST_TIME: Duration = Duration::from_secs(15);
 
 static STARTED: OnceLock<u64> = OnceLock::new();
 
@@ -28,10 +30,10 @@ type R = Result<Value, RpcErr>;
 fn invalid(msg: impl Into<String>) -> RpcErr { RpcErr(-32602, msg.into()) }
 
 fn hash_param(v: &Value) -> Result<Hash, RpcErr> {
-    v.as_str().and_then(from_hex).and_then(|b| b.try_into().ok()).ok_or_else(|| invalid("ожидается хеш: 64 hex-символа"))
+    v.as_str().and_then(from_hex).and_then(|b| b.try_into().ok()).ok_or_else(|| invalid("expected a hash: 64 hex characters"))
 }
 fn addr_param(v: &Value) -> Result<Address, RpcErr> {
-    Address::parse(v.as_str().ok_or_else(|| invalid("ожидается адрес abm1…"))?).map_err(invalid)
+    Address::parse(v.as_str().ok_or_else(|| invalid("expected an abm1… address"))?).map_err(invalid)
 }
 fn num_param(v: Option<&Value>, def: u64, max: u64) -> u64 { v.and_then(|x| x.as_u64()).unwrap_or(def).min(max) }
 
@@ -58,10 +60,18 @@ fn block_json(b: &Block, full: bool, c: &Chain) -> Value {
     })
 }
 
+/// Load over the last minute in percent of the target.
+fn load_pct(c: &Chain) -> f64 {
+    let since = now_ms().saturating_sub(60_000);
+    let txs: u64 = (0..=c.height()).rev().map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= since)).map(|m| m.tx_count as u64).sum();
+    let target = crate::fee::TARGET_TXS as f64 * 60_000.0 / c.genesis.block_time_ms.max(1) as f64;
+    (txs as f64 / target * 1000.0).round() / 10.0
+}
+
 fn status(c: &Chain) -> Value {
     let head = c.head();
     let h = c.height();
-    // среднее время блока и TPS за последние до 100 блоков
+    // average block time and TPS over the last 100 blocks at most
     let from = h.saturating_sub(100);
     let (avg, tps) = match (c.meta(from), h > from) {
         (Some(m0), true) => {
@@ -78,7 +88,10 @@ fn status(c: &Chain) -> Value {
         "height": h, "headHash": to_hex(&head.hash), "headTimestamp": head.timestamp_ms,
         "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
         "accounts": c.state.accounts(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
-        "minFee": c.min_fee.to_string(), "minFeeAbm": fmt_abm(c.min_fee), "consensus": "BFT, 2/3+ голосов валидаторов",
+        "minFee": c.suggested_fee().to_string(), "minFeeAbm": fmt_abm(c.suggested_fee()),
+        // the fee depends on load: now / network floor / how many times above the floor / last minute's load in % of the target
+        "nextFeeAbm": fmt_abm(c.next_fee()), "floorFeeAbm": fmt_abm(c.min_fee), "feeRatio": c.next_fee() as f64 / c.min_fee.max(1) as f64,
+        "loadPct": load_pct(c), "targetTps": crate::fee::TARGET_TXS as f64 * 1000.0 / c.genesis.block_time_ms.max(1) as f64, "consensus": "BFT, more than 2/3 of validators",
         "validators": c.validators().iter().map(|v| v.address().to_string()).collect::<Vec<_>>(),
         "engine": concat!("abium-chain/", env!("CARGO_PKG_VERSION")),
         "genesisHash": c.meta(0).map(|m| to_hex(&m.hash)), "startedAt": STARTED.get().copied(),
@@ -90,7 +103,20 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
     let mut c = chain.lock().unwrap();
     match method {
         "abm_status" => Ok(status(&c)),
-        "abm_chainInfo" => Ok(serde_json::to_value(&c.genesis).unwrap()),
+        // min_fee here is the fee that passes right now: wallets read it from this field
+        "abm_chainInfo" => {
+            let mut g = serde_json::to_value(&c.genesis).unwrap();
+            g["min_fee"] = json!(fmt_abm(c.suggested_fee()));
+            g["floor_fee"] = json!(c.genesis.min_fee);
+            Ok(g)
+        }
+        // Fee and number of transfers in the last N blocks, oldest first
+        "abm_feeHistory" => {
+            let n = num_param(p.first(), 60, 500);
+            let h = c.height();
+            Ok(json!((h.saturating_sub(n.saturating_sub(1))..=h).filter_map(|i| c.meta(i).map(|m| json!({
+                "height": i, "timestamp": m.timestamp_ms, "txCount": m.tx_count, "feeAbm": fmt_abm(m.fee) }))).collect::<Vec<_>>()))
+        }
         "abm_height" => Ok(json!(c.height())),
         "abm_getBlock" => {
             let full = p.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -98,7 +124,7 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
                 Some(Value::Number(n)) => n.as_u64().and_then(|h| c.block(h)),
                 Some(v @ Value::String(_)) => c.block_by_hash(&hash_param(v)?),
                 None => c.block(c.height()),
-                _ => return Err(invalid("ожидается высота или хеш блока")),
+                _ => return Err(invalid("expected a block height or hash")),
             };
             Ok(b.map_or(Value::Null, |b| block_json(&b, full, &c)))
         }
@@ -128,25 +154,25 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
             Ok(json!(out))
         }
         "abm_getTx" => {
-            let id = hash_param(p.first().ok_or_else(|| invalid("нужен id транзакции"))?)?;
+            let id = hash_param(p.first().ok_or_else(|| invalid("expected a transaction id"))?)?;
             Ok(c.tx(&id).map_or(Value::Null, |(t, loc)| tx_json(&t, loc, &c)))
         }
         "abm_getAccount" => {
-            let a = addr_param(p.first().ok_or_else(|| invalid("нужен адрес"))?)?;
+            let a = addr_param(p.first().ok_or_else(|| invalid("expected an address"))?)?;
             let acc = c.state.get(&a);
             Ok(json!({ "address": a.to_string(), "balance": acc.balance.to_string(), "balanceAbm": fmt_abm(acc.balance), "nonce": acc.nonce,
                 "pendingNonce": c.mempool.pending_nonce(&a, &c.state), "txCount": c.address_tx_count(&a),
                 "isValidator": c.validators().iter().any(|v| v.address() == a) }))
         }
         "abm_addressTxs" => {
-            let a = addr_param(p.first().ok_or_else(|| invalid("нужен адрес"))?)?;
+            let a = addr_param(p.first().ok_or_else(|| invalid("expected an address"))?)?;
             let limit = num_param(p.get(1), 20, 100) as usize;
             let offset = num_param(p.get(2), 0, 1_000_000) as usize;
             Ok(json!(c.address_txs(&a, limit, offset).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
         }
-        // Транзакции по дням (UTC) за последние N дней: [{ day: "2026-12-20", txs, blocks }]
+        // Transactions per day (UTC) for the last N days: [{ day: "2026-12-20", txs, blocks }]
         "abm_txChart" => {
-            let days = num_param(p.first(), 7, 90);
+            let days = num_param(p.first(), 7, 90).max(1);
             let today = now_ms() / 86_400_000;
             let from = today.saturating_sub(days - 1);
             let mut buckets = vec![(0u64, 0u64); days as usize];
@@ -164,18 +190,24 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
                 json!({ "day": civil(day), "txs": txs, "blocks": blocks })
             }).collect::<Vec<_>>()))
         }
+        // Encoded blocks with validator certificates, for full nodes: at most 100 blocks and about 1 MB per call
+        "abm_getRawBlocks" => {
+            let from = p.first().and_then(|v| v.as_u64()).ok_or_else(|| invalid("expected the height of the first block"))?;
+            let n = num_param(p.get(1), 100, 100) as usize;
+            Ok(json!(c.raw_blocks(from, n, 1 << 20).iter().map(|b| to_hex(b)).collect::<Vec<_>>()))
+        }
         "abm_validateAddress" => Ok(json!(p.first().and_then(|v| v.as_str()).map(|s| Address::parse(s).is_ok()).unwrap_or(false))),
         "abm_sendTx" => {
-            let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("ожидается подписанная транзакция в hex"))?;
+            let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("expected a signed transaction in hex"))?;
             let t = SignedTx::decode(&raw).map_err(|e| invalid(e.to_string()))?;
             let id = c.submit(t).map_err(|e| RpcErr(-32000, e.to_string()))?;
             Ok(json!(to_hex(&id)))
         }
-        _ => Err(RpcErr(-32601, format!("неизвестный метод {method}"))),
+        _ => Err(RpcErr(-32601, format!("unknown method {method}"))),
     }
 }
 
-/// Дни от 1970-01-01 → "ГГГГ-ММ-ДД" (алгоритм Хиннанта, без сторонних библиотек).
+/// Days since 1970-01-01 to "YYYY-MM-DD" (Hinnant's algorithm).
 fn civil(days: u64) -> String {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
@@ -193,8 +225,8 @@ fn handle_one(chain: &Shared, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|m| m.as_str());
     let params = match req.get("params") { Some(Value::Array(a)) => a.clone(), None | Some(Value::Null) => vec![], Some(v) => vec![v.clone()] };
-    let res = match method { Some(m) => call(chain, m, &params), None => Err(RpcErr(-32600, "нет method".into())) };
-    let id = id?; // уведомление (без id) — без ответа
+    let res = match method { Some(m) => call(chain, m, &params), None => Err(RpcErr(-32600, "no method".into())) };
+    let id = id?; // a notification has no id and gets no reply
     Some(match res {
         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
         Err(RpcErr(code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
@@ -205,8 +237,8 @@ pub fn handle_body(chain: &Shared, body: &[u8]) -> Value {
     match serde_json::from_slice::<Value>(body) {
         Ok(Value::Array(batch)) if !batch.is_empty() && batch.len() <= 50 => Value::Array(batch.iter().filter_map(|r| handle_one(chain, r)).collect()),
         Ok(v @ Value::Object(_)) => handle_one(chain, &v).unwrap_or(Value::Null),
-        Ok(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "неверный запрос" } }),
-        Err(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "это не JSON" } }),
+        Ok(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "invalid request" } }),
+        Err(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "not JSON" } }),
     }
 }
 
@@ -215,18 +247,31 @@ fn respond(s: &mut TcpStream, code: u16, reason: &str, body: &[u8]) {
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
 }
 
+/// Reads from the socket until one common deadline instead of a timeout per read.
+pub(crate) struct Deadline { s: TcpStream, until: Instant }
+impl Deadline {
+    pub(crate) fn new(s: TcpStream, time: Duration) -> Self { Deadline { s, until: Instant::now() + time } }
+}
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+        self.s.set_read_timeout(Some(left))?;
+        self.s.read(buf)
+    }
+}
+
 fn serve_conn(chain: &Shared, mut s: TcpStream) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    let mut r = BufReader::new(match s.try_clone() { Ok(c) => c, Err(_) => return });
+    let mut r = BufReader::new(match s.try_clone() { Ok(c) => Deadline::new(c, REQUEST_TIME), Err(_) => return });
     let mut line = String::new();
-    if r.read_line(&mut line).is_err() || line.len() > 2048 { return; }
+    if r.by_ref().take(2049).read_line(&mut line).is_err() || line.len() > 2048 { return; }
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
     let (mut len, mut seen) = (0usize, line.len());
     loop {
         let mut h = String::new();
-        if r.read_line(&mut h).is_err() { return; }
+        match r.by_ref().take(MAX_HEADER as u64 + 1).read_line(&mut h) { Ok(n) if n > 0 => {} _ => return }
         seen += h.len();
         if seen > MAX_HEADER { return respond(&mut s, 431, "Request Header Fields Too Large", b"{}"); }
         let t = h.trim_end();
@@ -250,7 +295,7 @@ fn serve_conn(chain: &Shared, mut s: TcpStream) {
     }
 }
 
-/// Запустить RPC: фиксированный пул потоков, соединения — через очередь (не плодим потоки под нагрузкой).
+/// Runs the RPC server: a fixed thread pool behind a bounded queue, so load does not create threads.
 pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let _ = STARTED.set(now_ms());
@@ -264,7 +309,7 @@ pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
         });
     }
     for s in listener.incoming().flatten() {
-        if tx.try_send(s).is_err() { /* очередь полна — соединение сбрасываем */ }
+        if tx.try_send(s).is_err() { /* the queue is full: drop the connection */ }
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Состояние сети: балансы и nonce счетов, правила исполнения переводов.
+//! Network state: balances and nonces of accounts, and the rules for executing transfers.
 
 use crate::codec::Writer;
 use crate::crypto::{hash, Address, Hash};
@@ -22,13 +22,13 @@ pub enum TxError {
 impl fmt::Display for TxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TxError::WrongChain => write!(f, "транзакция для другой сети (chain id)"),
-            TxError::BadSignature => write!(f, "подпись не сходится"),
-            TxError::BadNonce { expected, got } => write!(f, "неверный nonce: ожидается {expected}, получен {got}"),
-            TxError::FeeTooLow { min } => write!(f, "комиссия ниже минимальной ({} ABM)", fmt_abm(*min)),
-            TxError::Insufficient { have, need } => write!(f, "недостаточно средств: есть {} ABM, нужно {} ABM", fmt_abm(*have), fmt_abm(*need)),
-            TxError::Overflow => write!(f, "переполнение суммы"),
-            TxError::SelfTransfer => write!(f, "перевод самому себе"),
+            TxError::WrongChain => write!(f, "this transaction is for another network (chain id)"),
+            TxError::BadSignature => write!(f, "wrong signature"),
+            TxError::BadNonce { expected, got } => write!(f, "wrong nonce: expected {expected}, got {got}"),
+            TxError::FeeTooLow { min } => write!(f, "the fee is below the minimum ({} ABM)", fmt_abm(*min)),
+            TxError::Insufficient { have, need } => write!(f, "not enough funds: {} ABM available, {} ABM needed", fmt_abm(*have), fmt_abm(*need)),
+            TxError::Overflow => write!(f, "amount overflow"),
+            TxError::SelfTransfer => write!(f, "transfer to the same address"),
         }
     }
 }
@@ -46,9 +46,9 @@ impl State {
     pub fn accounts(&self) -> usize { self.accounts.len() }
     pub fn total_supply(&self) -> u128 { self.accounts.values().map(|a| a.balance).sum() }
 
-    /// Проверка без изменения состояния: подпись, сеть, nonce, комиссия, баланс.
+    /// Checks without changing the state: signature, network, nonce, fee, balance.
     pub fn check(&self, t: &SignedTx, chain_id: u32, min_fee: u128) -> Result<(), TxError> { self.check_with(t, chain_id, min_fee, true) }
-    /// `verify_sig = false` — подпись уже проверена при приёме в очередь (выпуск своего блока).
+    /// `verify_sig = false`: the signature was already checked when the transaction entered the queue.
     pub fn check_with(&self, t: &SignedTx, chain_id: u32, min_fee: u128, verify_sig: bool) -> Result<(), TxError> {
         if t.tx.chain_id != chain_id { return Err(TxError::WrongChain); }
         if t.tx.fee < min_fee { return Err(TxError::FeeTooLow { min: min_fee }); }
@@ -62,7 +62,7 @@ impl State {
         Ok(())
     }
 
-    /// Исполнить перевод: списать сумму и комиссию, начислить получателю, комиссию — валидатору блока.
+    /// Executes a transfer: takes amount and fee, credits the recipient, gives the fee to the block's validator.
     pub fn apply(&mut self, t: &SignedTx, chain_id: u32, min_fee: u128, proposer: Address) -> Result<(), TxError> {
         self.apply_with(t, chain_id, min_fee, proposer, true)
     }
@@ -70,7 +70,7 @@ impl State {
         self.check_with(t, chain_id, min_fee, verify_sig)?;
         let from = t.tx.sender();
         let need = t.tx.amount + t.tx.fee;
-        // сначала проверяем зачисления на переполнение, затем меняем — состояние не остаётся «наполовину»
+        // check credits for overflow first and change afterwards, so the state is never half updated
         self.get(&t.tx.to).balance.checked_add(t.tx.amount).ok_or(TxError::Overflow)?;
         let acc = self.accounts.entry(from).or_default();
         acc.balance -= need;
@@ -80,7 +80,7 @@ impl State {
         Ok(())
     }
 
-    /// Корень состояния: дерево Меркла по счетам, отсортированным по адресу. Пустые счета не учитываются.
+    /// State root: a Merkle tree over accounts sorted by address. Empty accounts are not included.
     pub fn root(&self) -> Hash {
         let mut items: Vec<(&Address, &Account)> = self.accounts.iter().filter(|(_, a)| a.balance > 0 || a.nonce > 0).collect();
         items.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -111,8 +111,8 @@ mod tests {
         assert_eq!(s.get(&b.address()).balance, 3 * UNIT);
         assert_eq!(s.get(&v.address()).balance, 10);
         assert_ne!(s.root(), root0);
-        assert_eq!(s.total_supply(), 10 * UNIT); // монеты не появляются и не исчезают
-        // повтор той же транзакции — неверный nonce
+        assert_eq!(s.total_supply(), 10 * UNIT); // coins neither appear nor vanish
+        // repeating the same transaction gives a wrong nonce
         assert!(matches!(s.apply(&mk(0, UNIT, 10), 1, 10, v.address()), Err(TxError::BadNonce { .. })));
         assert!(matches!(s.apply(&mk(1, 100 * UNIT, 10), 1, 10, v.address()), Err(TxError::Insufficient { .. })));
         assert!(matches!(s.apply(&mk(1, UNIT, 1), 1, 10, v.address()), Err(TxError::FeeTooLow { .. })));
