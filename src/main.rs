@@ -11,6 +11,8 @@
 //!   abium transfer --key key.json --pass-file pass.txt --to abm1… --amount 1.5 [--fee 0.0001] [--memo text] [--rpc http://127.0.0.1:8645]
 //!   abium vote     --key key.json --pass-file pass.txt --add KEY | --remove KEY [--withdraw] [--rpc http://127.0.0.1:8645]
 //!   abium lock     --key key.json --pass-file pass.txt --amount 1000 --end 2030-12-31 [--start DATE] [--cliff DATE] [--yes] [--rpc http://127.0.0.1:8645]
+//!   abium mine     --to abm1… [--threads 4] [--rpc http://127.0.0.1:8645]     needs no key, only the address that is paid
+//!   abium mining   [--rpc http://127.0.0.1:8645]
 //!   abium validators [--rpc http://127.0.0.1:8645]
 //!   abium status   [--rpc http://127.0.0.1:8645]
 //!   abium bench    [--txs 20000]
@@ -29,6 +31,8 @@ pub mod guard;
 pub mod keystore;
 mod lock;
 pub mod mempool;
+pub mod miner;
+pub mod mining;
 pub mod net;
 pub mod nft;
 pub mod rpc;
@@ -127,6 +131,7 @@ fn cmd_genesis(a: &Args) -> Result<(), String> {
         min_fee: a.get("min-fee").unwrap_or("0.0001").into(),
         validators,
         alloc,
+        mining_interval_ms: a.get("mining-interval-ms").map(|s| s.parse().map_err(|_| "--mining-interval-ms must be a number")).transpose()?,
         governance_delay_ms: a.get("governance-delay-ms").map(|s| s.parse().map_err(|_| "--governance-delay-ms must be a number")).transpose()?,
         block_version: types::BLOCK_VERSION,
     };
@@ -239,6 +244,7 @@ fn cmd_transfer(a: &Args) -> Result<(), String> {
         nft: None,
         gov: None,
         lock: None,
+        mine: None,
     }
     .sign(&key);
     let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
@@ -272,6 +278,7 @@ fn cmd_vote(a: &Args) -> Result<(), String> {
         nft: None,
         gov: Some(op),
         lock: None,
+        mine: None,
     }
     .sign(&key);
     let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
@@ -319,6 +326,7 @@ fn cmd_lock(a: &Args) -> Result<(), String> {
         nft: None,
         gov: None,
         lock: Some(l),
+        mine: None,
     }
     .sign(&key);
     let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
@@ -350,6 +358,7 @@ fn cmd_bench(a: &Args) -> Result<(), String> {
         validators: vec![to_hex(&v.public().0)],
         alloc: keys.iter().map(|k| Alloc { address: k.address().to_string(), balance: "1000000".into() }).collect(),
         governance_delay_ms: None,
+        mining_interval_ms: None,
         block_version: types::BLOCK_VERSION,
     };
     let dir = std::env::temp_dir().join(format!("abium-bench-{}", std::process::id()));
@@ -372,6 +381,7 @@ fn cmd_bench(a: &Args) -> Result<(), String> {
                 nft: None,
                 gov: None,
                 lock: None,
+                mine: None,
             }
             .sign(k)
         })
@@ -414,6 +424,8 @@ fn main() {
         "transfer" => cmd_transfer(&a),
         "vote" => cmd_vote(&a),
         "lock" => cmd_lock(&a),
+        "mine" => miner::run(a.get("rpc").unwrap_or("http://127.0.0.1:8645"), a.need("to").unwrap_or(""), a.get("threads")),
+        "mining" => cmd_show(&a, "abm_mining"),
         "status" => cmd_show(&a, "abm_status"),
         "validators" => cmd_show(&a, "abm_validators"),
         "bench" => cmd_bench(&a),

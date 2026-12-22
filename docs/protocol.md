@@ -73,6 +73,42 @@ A transfer is valid if it can be paid from the coins that are not locked. After 
 
 Locks need a node of version 0.6.0. `abium lock` shows the schedule and sends it with `--yes`, `abm_getAccount` returns `availableAbm`, `lockedAbm` and `locks`, `abm_locks [limit, offset]` lists all addresses with locks.
 
+## Mining
+
+The pool is the address whose 20 bytes are the ASCII text `abium mining rewards`: `abm1e6k7lxdf52qqlvmaftml0wm6gxjr5t4mlv60pv`. A valid proof of work pays `pool balance / 600000`, rounded down, taken from the pool. Coins are never created.
+
+A proof has version = 5 and the fields of a transfer with amount 0 and an empty memo. The recipient is the address that is paid, any except the pool. The sender is any key: it needs no coins, and nobody has to keep it. The fee is taken from the reward and must be smaller than it. After the time come the action (1), always 1, the seed of the round (32) and a counter (8).
+
+**The work.** Argon2id, version 0x13, 16 MiB, 1 pass, 1 lane, 32 bytes of output:
+
+```
+password = sender's public key (32) ‖ recipient (20) ‖ counter (8)
+salt     = seed (32)
+```
+
+The first 16 bytes of the output, as a number, must not exceed `(2^128 − 1) / difficulty`, rounded down. On average that takes as many attempts as the difficulty says. Test vector: public key 32 × `02`, recipient 20 × `03`, counter 7, seed 32 × `01` give `cb8c692ed18e93c33cd28138076bafd9871f9f4fbab31843445f51d8f31bd95a`.
+
+**Rounds.** A block pays at most one reward. After it a new round begins with a new seed, and proofs for the old one are invalid.
+
+```
+first seed = H("mining-start", H("genesis", genesis file))
+next seed  = H("mining-seed", seed ‖ H("mining-found", seed ‖ counter) ‖ time of the block)
+```
+
+The time of the block is in it so that the finder of a proof cannot start on the next round before the others.
+
+**Difficulty.** It starts at 1,000 and never falls below 100. With an interval `I` of 5 minutes, and `t` as the time since the block with the previous proof, at most `6 I`:
+
+```
+next difficulty = difficulty × 16 I / (15 I + t), rounded up
+```
+
+After 6 intervals without a proof the difficulty halves, and again with every further interval, by the time of the last block. So a round does not get stuck when many miners leave at once.
+
+After the first proof the state root becomes `H("state-mining", state root ‖ H("mining", seed ‖ difficulty ‖ time of the last proof ‖ number of proofs ‖ ABM paid))`, on top of the root with NFTs, votes and locks. The numbers take 8 bytes each, the amount 16.
+
+Proofs need a node of version 0.7.0. `abium mine` looks for them, `abm_mining` returns the round, the difficulty and the pool. In `abm_getTx` and in lists a reward appears as a transfer from the pool.
+
 ## Votes on the validator set
 
 A vote has version = 3 and the fields of a transfer to the own address with amount 0 and an empty memo. After the time comes the action (1) and the public key it is about (32): 1 add, 2 remove, 3 withdraw a vote to add, 4 withdraw a vote to remove. The fee is the same as for transfers.

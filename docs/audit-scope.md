@@ -32,6 +32,7 @@ Out of scope: `crypto::pq` (an experiment that nothing uses), the website, the o
 | An RPC endpoint that a full node follows | lie, lag, stay silent | make the full node accept a false block |
 | The network | lose, delay, reorder and repeat messages, read all traffic | cause two final blocks at one height |
 | Fewer than n/3 validators | sign contradicting votes, propose nonsense, stay silent, censor in their own turn | create a fork, stop the network for good, change the validator set, move ABM of others |
+| A miner | send any proof, work with any computing power, stop at any time | get more than one reward for a proof, take somebody else's, take coins from the pool without the work, slow down a node with junk |
 | More than 2/3 of the validators acting together | censor, stop the network, change the validator set, sign a second history, date blocks ahead | move ABM without the owner's key, create ABM or open a lock early in the eyes of full nodes |
 | Someone with a copy of a key file | try passwords | learn the key without the password |
 

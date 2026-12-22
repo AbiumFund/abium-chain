@@ -29,3 +29,34 @@ jobs:
           gh release create "$GITHUB_REF_NAME" abium-x86_64-linux.tar.gz SHA256SUMS --title "$GITHUB_REF_NAME" --notes "Changes: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md). Check the build: [docs/build.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/build.md)."
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # Ordinary computers, mostly for mining. The release does not wait for them.
+  desktop:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: abium-aarch64-macos }
+          - { os: windows-latest, name: abium-x86_64-windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - run: |
+          mkdir dist && cp target/release/abium* LICENSE dist/ && rm -f dist/*.d dist/*.pdb && cp -r networks dist/ && ls dist
+          if [ "$RUNNER_OS" = Windows ]; then (cd dist && 7z a -tzip "../$NAME.zip" .); else tar -C dist -czf "$NAME.tar.gz" .; fi
+          (sha256sum "$NAME".* || shasum -a 256 "$NAME".*) > "SHA256SUMS-$NAME" && cat "SHA256SUMS-$NAME"
+        env:
+          NAME: ${{ matrix.name }}
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: abium-*.*
+      - run: gh release upload "$GITHUB_REF_NAME" "$NAME".* "SHA256SUMS-$NAME" --clobber
+        env:
+          NAME: ${{ matrix.name }}
+          GH_TOKEN: ${{ github.token }}

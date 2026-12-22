@@ -10,6 +10,7 @@ use crate::consensus::{sign_vote, Kind, Msg, Proposal};
 use crate::crypto::{Address, Keypair, PublicKey};
 use crate::gov::GovOp;
 use crate::lock::Lock;
+use crate::mining::Proof;
 use crate::net::Wire;
 use crate::nft::NftOp;
 use crate::rpc;
@@ -87,6 +88,7 @@ fn transactions(k: &Keypair) -> Vec<SignedTx> {
         nft: None,
         gov: None,
         lock: None,
+        mine: None,
     };
     let (id, name) = ([5; 32], String::from("Genesis"));
     let ops = [
@@ -105,6 +107,8 @@ fn transactions(k: &Keypair) -> Vec<SignedTx> {
     out.extend(ops.into_iter().map(|op| Transaction { nft: Some(op), memo: vec![], ..base.clone() }.sign(k)));
     let lock = Lock { amount: 5 * UNIT, start: 1, cliff: 2, end: 9_000_000 };
     out.push(Transaction { lock: Some(lock), memo: vec![], ..base.clone() }.sign(k));
+    let mine = Proof { seed: id, counter: 11 };
+    out.push(Transaction { mine: Some(mine), memo: vec![], amount: 0, ..base.clone() }.sign(k));
     out.extend(gov.into_iter().map(|op| Transaction { gov: Some(op), memo: vec![], ..base.clone() }.sign(k)));
     out
 }
@@ -124,6 +128,7 @@ fn chain(name: &str, k: &Keypair) -> Chain {
         validators: vec![to_hex(&k.public().0)],
         alloc: vec![Alloc { address: k.address().to_string(), balance: "1000".into() }],
         governance_delay_ms: None,
+        mining_interval_ms: None,
         block_version: BLOCK_VERSION,
     };
     Chain::open(&dir, g).unwrap()
@@ -238,6 +243,7 @@ fn fuzz_rpc() {
             nft: None,
             gov: None,
             lock: None,
+            mine: None,
         }
         .sign(&k),
     )

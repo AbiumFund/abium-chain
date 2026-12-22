@@ -197,6 +197,7 @@ mod tests {
             nft: None,
             gov: None,
             lock: None,
+            mine: None,
         }
         .sign(k)
     }

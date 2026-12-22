@@ -4,6 +4,7 @@ use crate::codec::to_hex;
 use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
 use crate::gov::Governance;
 use crate::mempool::{Mempool, PoolError};
+use crate::mining::{Mining, INTERVAL_MS, POOL};
 use crate::state::{State, TxError};
 use crate::store::BlockFile;
 use crate::types::{merkle_root, parse_abm, Block, CommitSig, Header, SignedTx, BLOCK_VERSION, BLOCK_VERSION_SOLO};
@@ -32,6 +33,9 @@ pub struct Genesis {
     /// How long a change of the validator set waits after the vote. Seven days if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governance_delay_ms: Option<u64>,
+    /// How often a reward for a proof of work is expected. Five minutes if absent; for test networks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mining_interval_ms: Option<u64>,
     /// Version of block 0. Mainnet began with 1, before validators could vote. The block itself commits to it.
     #[serde(default = "current_version", skip_serializing)]
     pub block_version: u8,
@@ -119,6 +123,8 @@ pub struct Chain {
     /// Which copy a transaction is about: a new copy gets its number only in the block.
     copy_of: HashMap<Hash, u32>,
     new_copies: HashMap<Hash, u32>,
+    /// What a proof of work was paid.
+    rewards: HashMap<Hash, u128>,
     /// Heights of blocks with transactions: lists skip the empty ones.
     busy: Vec<u64>,
 }
@@ -165,6 +171,7 @@ impl Genesis {
     pub fn initial_state(&self) -> Result<State, String> {
         let mut s = State::default();
         s.set_governance(Governance::new(self.validator_keys()?, self.governance_delay_ms.unwrap_or(crate::gov::DEFAULT_DELAY_MS)));
+        s.set_mining(Mining::new(self.id(), self.mining_interval_ms.unwrap_or(INTERVAL_MS)));
         for a in &self.alloc {
             let addr = Address::parse(&a.address).map_err(|e| format!("{}: {e}", a.address))?;
             let v = parse_abm(&a.balance).ok_or(format!("invalid amount {}", a.balance))?;
@@ -173,9 +180,13 @@ impl Genesis {
         s.end_block(self.timestamp_ms);
         Ok(s)
     }
+    /// The hash of all parameters and initial balances.
+    fn id(&self) -> Hash {
+        hash("genesis", serde_json::to_string(self).unwrap().as_bytes())
+    }
     /// Block 0 is unsigned. Its hash covers the whole genesis, so two networks cannot be confused.
     pub fn block(&self, state: &State) -> Block {
-        let id = hash("genesis", serde_json::to_string(self).unwrap().as_bytes());
+        let id = self.id();
         let header = Header {
             version: self.block_version,
             chain_id: self.chain_id,
@@ -213,6 +224,7 @@ impl Chain {
             by_nft: HashMap::new(),
             copy_of: HashMap::new(),
             new_copies: HashMap::new(),
+            rewards: HashMap::new(),
             busy: vec![],
         };
         let g = chain.genesis.block(&chain.state);
@@ -344,6 +356,9 @@ impl Chain {
     pub fn copy_of(&self, tx: &Hash) -> Option<u32> {
         self.copy_of.get(tx).copied()
     }
+    pub fn reward_of(&self, tx: &Hash) -> Option<u128> {
+        self.rewards.get(tx).copied()
+    }
     pub fn address_tx_count(&self, a: &Address) -> usize {
         self.by_address.get(a).map_or(0, |l| l.len())
     }
@@ -353,15 +368,24 @@ impl Chain {
         if !tx.verify_signature() {
             return Err(ChainError::Tx(TxError::BadSignature));
         }
+        if tx.tx.mine.is_some() {
+            self.check_proof(&tx)?;
+            self.state.mining().check_work(&tx.tx, self.state.now()).map_err(ChainError::Tx)?;
+        }
         self.submit_verified(tx)
     }
-    /// The same for a transaction whose signature has already been checked, so that nobody waits for that.
+    /// Everything about a proof of work except the work itself: cheap, and it keeps junk from costing any.
+    pub fn check_proof(&self, tx: &SignedTx) -> Result<(), ChainError> {
+        self.state.check_with(tx, self.genesis.chain_id, self.next_fee, false).map_err(ChainError::Tx)
+    }
+    /// The same for a transaction whose signature and work have already been checked, so that nobody waits for that.
     pub fn submit_verified(&mut self, tx: SignedTx) -> Result<Hash, ChainError> {
         if tx.tx.memo.len() > crate::types::MEMO_MAX {
             return Err(ChainError::Invalid("the memo is too long".into()));
         }
         let base = self.state.get(&tx.tx.sender()).nonce;
-        if tx.tx.nonce == base {
+        // a proof of work costs its sender nothing, so it may not wait behind others in the queue
+        if tx.tx.nonce == base || tx.tx.mine.is_some() {
             self.state.check_with(&tx, self.genesis.chain_id, self.next_fee, false).map_err(ChainError::Tx)?;
         } else {
             if tx.tx.chain_id != self.genesis.chain_id {
@@ -512,6 +536,11 @@ impl Chain {
             if to != from {
                 self.by_address.entry(to).or_default().push(loc);
             }
+            if t.tx.mine.is_some() {
+                // the coins come from the pool, and there is one reward per block
+                self.by_address.entry(POOL).or_default().push(loc);
+                self.rewards.insert(t.id(), self.state.mining().last_reward());
+            }
             if let Some(op) = t.tx.nft.as_ref().filter(|op| **op != crate::nft::NftOp::Seal) {
                 let id = op.id(&from);
                 self.by_nft.entry((id, 0)).or_default().push(loc);
@@ -564,6 +593,7 @@ mod tests {
             validators: vec![to_hex(&v.public().0)],
             alloc: vec![Alloc { address: rich.to_string(), balance: "1000000".into() }],
             governance_delay_ms: None,
+            mining_interval_ms: None,
             block_version: BLOCK_VERSION,
         }
     }
@@ -596,6 +626,7 @@ mod tests {
                     nft: None,
                     gov: None,
                     lock: None,
+                    mine: None,
                 }
                 .sign(&alice);
                 c.submit(t).unwrap();
@@ -636,8 +667,21 @@ mod tests {
         let fee = parse_abm("0.0001").unwrap();
         let id = item_id(&seller.address(), &[7; 32]);
         let tx = |k: &Keypair, nonce, to: Address, amount, fee, nft| {
-            Transaction { chain_id: 7177, nonce, from: k.public(), to, amount, fee, memo: vec![], timestamp_ms: 0, nft, gov: None, lock: None }
-                .sign(k)
+            Transaction {
+                chain_id: 7177,
+                nonce,
+                from: k.public(),
+                to,
+                amount,
+                fee,
+                memo: vec![],
+                timestamp_ms: 0,
+                nft,
+                gov: None,
+                lock: None,
+                mine: None,
+            }
+            .sign(k)
         };
         let root;
         {
@@ -697,6 +741,66 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Two miners find a proof for the same round: one is paid, the other goes on. Junk never enters the queue, the
+    /// pool gets a history, and a restart gives the same result.
+    #[test]
+    fn mining_through_queue_blocks_and_restart() {
+        use crate::mining::{meets, Proof, Worker, SHARE};
+        let (v, rich, x, y) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let (dir, cold) = (tmp("mine"), Address([8; 20]));
+        let g = genesis_for(&v, &rich.address());
+        let (t0, fee) = (g.timestamp_ms, parse_abm("0.0001").unwrap());
+        let tx = |k: &Keypair, nonce, to, amount, fee, mine| {
+            Transaction {
+                chain_id: 7177,
+                nonce,
+                from: k.public(),
+                to,
+                amount,
+                fee,
+                memo: vec![],
+                timestamp_ms: 0,
+                nft: None,
+                gov: None,
+                lock: None,
+                mine,
+            }
+            .sign(k)
+        };
+        let search = |c: &Chain, k: &Keypair, good: bool| {
+            let (m, mut w) = (c.state.mining(), Worker::default());
+            let mut all = (0..).map(|counter| Proof { seed: *m.seed(), counter });
+            all.find(|p| meets(&w.output(p, &k.public(), &cold), m.difficulty(c.state.now())) == good)
+        };
+        let root = {
+            let mut c = Chain::open(&dir, g.clone()).unwrap();
+            let p = search(&c, &x, true);
+            assert!(c.submit(tx(&x, 0, cold, 0, fee, p)).is_err(), "the pool is still empty");
+            c.submit(tx(&rich, 0, POOL, 600 * UNIT, fee, None)).unwrap();
+            c.produce(&v, t0 + 1000).unwrap().unwrap();
+            // not enough work, or behind something else in the queue, where it could not be checked
+            assert!(c.submit(tx(&x, 0, cold, 0, fee, search(&c, &x, false))).is_err());
+            assert!(c.submit(tx(&x, 1, cold, 0, fee, p)).is_err());
+            assert!(c.mempool.is_empty());
+            let (first, second) = (tx(&x, 0, cold, 0, fee, p), tx(&y, 0, cold, 0, fee * 2, search(&c, &y, true)));
+            c.submit(first.clone()).unwrap();
+            c.submit(second.clone()).unwrap();
+            assert_eq!(c.produce(&v, t0 + 2000).unwrap().unwrap().txs, vec![second.clone()]);
+            assert!(c.mempool.is_empty() && c.tx(&first.id()).is_none(), "the round is over");
+            let reward = 600 * UNIT / SHARE;
+            assert_eq!((c.reward_of(&second.id()), c.state.get(&cold).balance), (Some(reward), reward - 2 * fee));
+            let shown = crate::rpc::tx_json(&second, None, &c);
+            assert_eq!((shown["from"].as_str(), shown["amount"].as_str()), (Some(&*POOL.to_string()), Some(&*(reward - 2 * fee).to_string())));
+            c.submit(tx(&x, 0, cold, 0, fee, search(&c, &x, true))).unwrap();
+            c.produce(&v, t0 + 3000).unwrap().unwrap();
+            assert_eq!(c.address_tx_count(&POOL), 3);
+            c.state.root()
+        };
+        let c = Chain::open(&dir, g).unwrap();
+        assert_eq!((c.state.root(), c.state.mining().count(), c.address_tx_count(&POOL)), (root, 2, 3));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Locked coins are out of reach in the queue and in blocks, are released by the time of the blocks, and a restart
     /// gives the same result.
     #[test]
@@ -707,8 +811,21 @@ mod tests {
         let g = genesis_for(&v, &a.address());
         let (t0, fee) = (g.timestamp_ms, parse_abm("0.0001").unwrap());
         let tx = |nonce, to, amount, lock| {
-            Transaction { chain_id: 7177, nonce, from: a.public(), to, amount, fee, memo: vec![], timestamp_ms: 0, nft: None, gov: None, lock }
-                .sign(&a)
+            Transaction {
+                chain_id: 7177,
+                nonce,
+                from: a.public(),
+                to,
+                amount,
+                fee,
+                memo: vec![],
+                timestamp_ms: 0,
+                nft: None,
+                gov: None,
+                lock,
+                mine: None,
+            }
+            .sign(&a)
         };
         let (total, me) = (Chain::open(&dir, g.clone()).unwrap().state.get(&a.address()).balance, a.address());
         let l = Lock { amount: total / 2, start: t0, cliff: t0 + 10_000, end: t0 + 20_000 };
@@ -769,6 +886,7 @@ mod tests {
                 nft: None,
                 gov: None,
                 lock: None,
+                mine: None,
             }
             .sign(k)
         };
@@ -837,6 +955,7 @@ mod tests {
                             nft: None,
                             gov: None,
                             lock: None,
+                            mine: None,
                         }
                         .sign(k),
                     )
@@ -940,6 +1059,7 @@ mod tests {
                         nft: None,
                         gov: None,
                         lock: None,
+                        mine: None,
                     }
                     .sign(&alice),
                 )

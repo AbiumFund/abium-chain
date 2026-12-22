@@ -1,5 +1,12 @@
 # Changes
 
+## 0.7.0
+
+- **Mining.** Anyone can earn ABM by proof of work, with nothing but an address: `abium mine --to abm1…`. Rewards come from a pool that nobody has a key for, and no coins are created. New commands: `abium mine` and `abium mining`. New RPC method: `abm_mining`. [How it works](docs/mining.md).
+- Releases contain programs for macOS and Windows as well.
+
+Mining begins when the pool has coins. Nodes of version 0.6 stop at the first reward. Please update.
+
 ## 0.6.1
 
 - A node that follows the network sends a transfer again until it is in a block. Before, a transfer could get stuck in the queue of that node if the validator restarted at the same moment.

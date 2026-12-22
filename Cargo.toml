@@ -1,6 +1,6 @@
 [package]
 name = "abium-chain"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "Node of the Abium network: an independent blockchain with its own addresses, blocks, consensus and RPC"
 license = "Apache-2.0"

@@ -501,6 +501,7 @@ mod tests {
                 nft: Some(op),
                 gov: None,
                 lock: None,
+                mine: None,
             }
             .sign(k)
         }

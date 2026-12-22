@@ -167,7 +167,21 @@ mod tests {
     const FEE: u128 = 10;
 
     fn tx(k: &Keypair, nonce: u64, to: Address, amount: u128, lock: Option<Lock>) -> SignedTx {
-        Transaction { chain_id: 1, nonce, from: k.public(), to, amount, fee: FEE, memo: vec![], timestamp_ms: 0, nft: None, gov: None, lock }.sign(k)
+        Transaction {
+            chain_id: 1,
+            nonce,
+            from: k.public(),
+            to,
+            amount,
+            fee: FEE,
+            memo: vec![],
+            timestamp_ms: 0,
+            nft: None,
+            gov: None,
+            lock,
+            mine: None,
+        }
+        .sign(k)
     }
     fn state(k: &Keypair, abm: u128) -> State {
         let mut s = State::default();
@@ -292,6 +306,7 @@ mod tests {
                 nft: None,
                 gov: None,
                 lock,
+                mine: None,
             }
             .sign(k);
             done[lock.is_some() as usize] += s.apply_with(&t, 1, 1, v, false).is_ok() as u32;

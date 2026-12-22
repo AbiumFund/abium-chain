@@ -8,10 +8,12 @@ The result depends on the compiler, the target and the paths. Our releases are b
 
 ```sh
 git clone https://github.com/AbiumFund/abium-chain && cd abium-chain
-git checkout v0.6.1
+git checkout v0.7.0
 docker run --rm -v "$PWD":/build -w /build rust:1.92.0-bookworm cargo build --release --locked
 sha256sum target/release/abium
 ```
+
+The programs for macOS and Windows in a release are built by GitHub on its own machines, without Docker. We do not promise that you get the same bytes there.
 
 Compare the hash with `SHA256SUMS` of the [release](https://github.com/AbiumFund/abium-chain/releases). `Cargo.lock` fixes the version and the checksum of every dependency.
 

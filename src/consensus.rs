@@ -694,6 +694,7 @@ mod tests {
             validators: validators.iter().map(|p| to_hex(&p.0)).collect(),
             alloc: vec![Alloc { address: rich.to_string(), balance: "1000000".into() }],
             governance_delay_ms: None,
+            mining_interval_ms: None,
             block_version: crate::types::BLOCK_VERSION,
         }
     }
@@ -722,6 +723,7 @@ mod tests {
             nft: None,
             gov: None,
             lock: None,
+            mine: None,
         }
         .sign(from)
     }
@@ -886,6 +888,7 @@ mod tests {
             nft: None,
             gov: Some(crate::gov::GovOp { key, add, withdraw: false }),
             lock: None,
+            mine: None,
         }
         .sign(by);
         net.submit_all(t);

@@ -14,12 +14,13 @@ We would rather state this plainly than have you find out.
 | Consensus | Proof of Authority with one validator | BFT, more than 2/3 of 4 validators |
 | Who runs them | the Abium team | the Abium team, all four on one server |
 | Changing the validators | by votes of the validators, 7 days in advance | by votes of the validators, 7 days in advance |
-| Software | [release 0.6.1](../../releases/tag/v0.6.1) | branch `master`, 0.6 |
+| Software | [release 0.6.1](../../releases/tag/v0.6.1) | [release 0.7.0](../../releases/tag/v0.7.0) |
+| Mining | not yet | [on](docs/mining.md) |
 | Supply | 21,000,000 ABM, allocated to one team address in genesis | 1,000,000 test ABM without value |
 
 - Mainnet is **not decentralized yet**. You trust one validator to stay online, not to censor transfers and not to rewrite recent blocks. It cannot move your ABM.
 - The code has had an [internal review](docs/security-review.md). It has had **no independent audit**.
-- There are no smart contracts. The chain transfers and locks ABM and records who owns which NFT, and nothing else.
+- There are no smart contracts. The chain transfers and locks ABM, pays rewards for mining and records who owns which NFT, and nothing else.
 - Nothing here is an offer or a promise of income.
 
 **Where this is going:** the team should not be able to decide anything alone. The code for that is here: validators are [added and removed by votes](docs/protocol.md#votes-on-the-validator-set), without an administrator key, on mainnet and on the testnet. Code is not enough, though: as long as all validators are ours, so are all votes. Next steps:
@@ -48,6 +49,7 @@ cargo build --release
 
 Test coins are free: [abiumhub.ru/testnet](https://abiumhub.ru/testnet).
 
+- [Mine with your computer](docs/mining.md)
 - [Run a full node](docs/full-node.md)
 - [Become a validator](docs/validator.md)
 - [Build the same binary as we do](docs/build.md)
@@ -63,6 +65,7 @@ Test coins are free: [abiumhub.ru/testnet](https://abiumhub.ru/testnet).
 | Fees | start at 0.0001 ABM and follow network load, at most 12.5 % per second |
 | Consensus | Byzantine fault tolerant voting, similar to Tendermint; a block is final with more than 2/3 of the validators |
 | Vesting | owners can lock their own coins with a start, a cliff and an end; nobody can shorten or cancel a lock |
+| Mining | anyone can earn coins from a pool without a key by proof of work (Argon2id, 16 MiB); no coins are created, blocks stay a matter of the validators |
 | Governance | validators vote on who is a validator; more than 2/3 and a delay of 7 days; no administrator key |
 | Blocks | every second when there are transfers, a heartbeat block otherwise |
 | Storage | one append-only file with checksums; every block is checked and executed again at start |
@@ -75,7 +78,7 @@ The byte-level description is in [docs/protocol.md](docs/protocol.md).
 ```sh
 cargo test --release                  # unit tests, randomized input, 200 simulated networks
 cargo test --release -- --ignored     # proves that the simulation can detect a fork
-python3 scripts/cluster-test.py       # six real nodes: killed, restarted, coins locked and released, one voted in and one voted out
+python3 scripts/cluster-test.py       # six real nodes: killed, restarted, coins locked and released, a miner at work, one voted in and one voted out
 python3 scripts/rpc-load-test.py      # requests do not hold up blocks
 ```
 

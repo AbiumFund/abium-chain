@@ -3,7 +3,7 @@
 
 Checks a transfer sent through the full node, the loss of one validator, a halt without a quorum, recovery after
 every validator is killed at once, a fifth validator voted in and another one voted out, and that all nodes hold
-identical blocks. Takes about 70 seconds.
+identical blocks. A miner that knows only an address works through all of it. Takes about 80 seconds.
 
     cargo build --release && python3 scripts/cluster-test.py
 
@@ -17,6 +17,7 @@ DIR = tempfile.mkdtemp(prefix="abium-cluster-")
 VALIDATORS, FOLLOWER, NEWCOMER = [1, 2, 3, 4], 5, 6
 DELAY_MS = 4000
 LOCK_MS = 30000
+POOL, REWARDS = "abm1e6k7lxdf52qqlvmaftml0wm6gxjr5t4mlv60pv", "abm100000000000000000000000000000000nt2j54"
 procs = {}
 
 
@@ -123,15 +124,21 @@ def main():
     address = {i: json.load(open(os.path.join(DIR, f"k{i}.json")))["address"] for i in range(1, 7)}
     cli("genesis", *[a for i in VALIDATORS for a in ("--validator", f"k{i}.json")], "--alloc", f"{address[5]}=1000000",
         *[a for i in VALIDATORS + [NEWCOMER] for a in ("--alloc", f"{address[i]}=1")],
-        "--chain-id", "7199", "--empty-ms", "1000", "--governance-delay-ms", str(DELAY_MS), "--out", "genesis.json")
+        "--alloc", f"{POOL}=600000", "--mining-interval-ms", "5000", "--chain-id", "7199", "--empty-ms", "1000", "--governance-delay-ms", str(DELAY_MS), "--out", "genesis.json")
     for i in VALIDATORS + [FOLLOWER]:
         start(i)
     wait("four validators produce blocks and the full node follows", 20, lambda: min(map(height, VALIDATORS + [FOLLOWER])) >= 2)
 
     cli("transfer", "--key", "k5.json", "--pass-file", "pass.txt", "--to", address[1], "--amount", "1.5",
         "--rpc", f"http://127.0.0.1:{rpc_port(FOLLOWER)}")
+    with open(os.path.join(DIR, "miner.log"), "a") as log:
+        procs["miner"] = subprocess.Popen([BIN, "mine", "--to", REWARDS, "--threads", "1", "--rpc", f"http://127.0.0.1:{rpc_port(FOLLOWER)}"],
+                                          cwd=DIR, stdout=log, stderr=log)
     paid = lambda i: float(rpc(i, "abm_getAccount", address[1])["balanceAbm"]) >= 2.5
     wait("a transfer sent through the full node reaches every node", 15, lambda: all(map(paid, VALIDATORS + [FOLLOWER])))
+
+    mined = lambda i: float(rpc(i, "abm_getAccount", REWARDS)["balanceAbm"])
+    wait("a miner without any coins is paid from the pool", 60, lambda: all(mined(i) > 0.99 for i in VALIDATORS + [FOLLOWER]))
 
     owner = ("--key", "k5.json", "--pass-file", "pass.txt", "--rpc", f"http://127.0.0.1:{rpc_port(FOLLOWER)}")
     account = lambda i: rpc(i, "abm_getAccount", address[5])
@@ -181,6 +188,13 @@ def main():
     if second.returncode == 0 or "another node" not in second.stderr:
         raise SystemExit("FAILED: two nodes opened the same data")
     governance(address)
+    count = rpc(2, "abm_mining")["count"]
+    wait("mining goes on after all of this", 60, lambda: rpc(2, "abm_mining")["count"] > max(count, 3))
+    m = rpc(2, "abm_mining")
+    if abs(float(m["poolAbm"]) + float(m["paidAbm"]) - 600000) > 1e-6 or rpc(2, "abm_status")["supplyAbm"] != "1600005":
+        raise SystemExit("FAILED: coins have appeared or vanished")
+    procs["miner"].kill()
+    time.sleep(2)
     top = min(map(height, VALIDATORS + [FOLLOWER, NEWCOMER]))
     chains = [[rpc(i, "abm_getBlock", x)["hash"] for x in range(top + 1)] for i in VALIDATORS + [FOLLOWER, NEWCOMER]]
     if any(c != chains[0] for c in chains):

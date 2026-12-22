@@ -1,9 +1,10 @@
-//! Network state: balances and nonces of accounts, locked coins, NFTs, the validator set, and the rules for executing transactions.
+//! Network state: balances and nonces of accounts, locked coins, NFTs, mining, the validator set, and the rules for executing transactions.
 
 use crate::codec::Writer;
 use crate::crypto::{hash, Address, Hash};
 use crate::gov::{Change, Governance};
 use crate::lock::Locks;
+use crate::mining::{Mining, POOL};
 use crate::nft::Items;
 use crate::types::{fmt_abm, merkle_root, SignedTx, Transaction};
 use std::collections::HashMap;
@@ -27,6 +28,7 @@ pub enum TxError {
     Nft(&'static str),
     Governance(&'static str),
     Lock(&'static str),
+    Mining(&'static str),
 }
 impl fmt::Display for TxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -38,7 +40,7 @@ impl fmt::Display for TxError {
             TxError::Insufficient { have, need } => write!(f, "not enough funds: {} ABM available, {} ABM needed", fmt_abm(*have), fmt_abm(*need)),
             TxError::Overflow => write!(f, "amount overflow"),
             TxError::SelfTransfer => write!(f, "transfer to the same address"),
-            TxError::Nft(s) | TxError::Governance(s) | TxError::Lock(s) => write!(f, "{s}"),
+            TxError::Nft(s) | TxError::Governance(s) | TxError::Lock(s) | TxError::Mining(s) => write!(f, "{s}"),
         }
     }
 }
@@ -49,6 +51,7 @@ pub struct State {
     nfts: Items,
     gov: Governance,
     locks: Locks,
+    mining: Mining,
     /// Time of the last block. Locks are measured by it, so every node gets the same answer.
     now: u64,
 }
@@ -69,6 +72,12 @@ impl State {
     pub fn locks(&self) -> &Locks {
         &self.locks
     }
+    pub fn mining(&self) -> &Mining {
+        &self.mining
+    }
+    pub fn set_mining(&mut self, m: Mining) {
+        self.mining = m;
+    }
     pub fn now(&self) -> u64 {
         self.now
     }
@@ -84,11 +93,16 @@ impl State {
     /// Closes a block after its transactions: changes of the validator set that are due take effect.
     pub fn end_block(&mut self, timestamp_ms: u64) -> Option<Change> {
         self.now = timestamp_ms;
+        self.mining.end_block(timestamp_ms);
         self.gov.end_block(timestamp_ms)
     }
-    /// Is the NFT action, the vote or the lock of this transaction still possible?
+    /// Is the NFT action, the vote, the lock or the reward of this transaction still possible?
     pub fn check_action(&self, t: &Transaction) -> Result<(), TxError> {
-        self.nfts.check(t).and_then(|()| self.gov.check(t)).and_then(|()| self.locks.check(t, self.now))
+        self.nfts
+            .check(t)
+            .and_then(|()| self.gov.check(t))
+            .and_then(|()| self.locks.check(t, self.now))
+            .and_then(|()| self.mining.check(t, self.get(&POOL).balance))
     }
     pub fn accounts(&self) -> usize {
         self.accounts.len()
@@ -101,7 +115,7 @@ impl State {
     pub fn check(&self, t: &SignedTx, chain_id: u32, min_fee: u128) -> Result<(), TxError> {
         self.check_with(t, chain_id, min_fee, true)
     }
-    /// `verify_sig = false`: the signature was already checked when the transaction entered the queue.
+    /// `verify_sig = false`: signature and proof of work were already checked when the transaction entered the queue.
     pub fn check_with(&self, t: &SignedTx, chain_id: u32, min_fee: u128, verify_sig: bool) -> Result<(), TxError> {
         if t.tx.chain_id != chain_id {
             return Err(TxError::WrongChain);
@@ -110,7 +124,7 @@ impl State {
             return Err(TxError::FeeTooLow { min: min_fee });
         }
         let from = t.tx.sender();
-        if from == t.tx.to && t.tx.nft.is_none() && t.tx.gov.is_none() && t.tx.lock.is_none() {
+        if from == t.tx.to && t.tx.nft.is_none() && t.tx.gov.is_none() && t.tx.lock.is_none() && t.tx.mine.is_none() {
             return Err(TxError::SelfTransfer);
         }
         let acc = self.get(&from);
@@ -126,6 +140,9 @@ impl State {
         if verify_sig && !t.verify_signature() {
             return Err(TxError::BadSignature);
         }
+        if verify_sig {
+            self.mining.check_work(&t.tx, self.now)?;
+        }
         Ok(())
     }
 
@@ -136,6 +153,16 @@ impl State {
     pub fn apply_with(&mut self, t: &SignedTx, chain_id: u32, min_fee: u128, proposer: Address, verify_sig: bool) -> Result<(), TxError> {
         self.check_with(t, chain_id, min_fee, verify_sig)?;
         let from = t.tx.sender();
+        if let Some(p) = &t.tx.mine {
+            let reward = Mining::reward(self.get(&POOL).balance);
+            self.accounts.entry(POOL).or_default().balance -= reward;
+            self.accounts.entry(from).or_default().nonce += 1;
+            // these coins were in the pool a moment ago, no balance can overflow
+            self.credit(t.tx.to, reward - t.tx.fee)?;
+            self.credit(proposer, t.tx.fee)?;
+            self.mining.apply(p, reward);
+            return Ok(());
+        }
         let need = t.tx.amount + t.tx.fee;
         // check credits for overflow first and change afterwards, so the state is never half updated
         self.get(&t.tx.to).balance.checked_add(t.tx.amount).ok_or(TxError::Overflow)?;
@@ -168,10 +195,11 @@ impl State {
             w.fixed(a).fixed(b);
             hash(domain, &w.finish())
         };
-        // without NFTs, and before the first vote and the first lock, the root is the same as before they existed
+        // without NFTs, and before the first vote, the first lock and the first proof of work, the root is the same as before they existed
         let assets = if self.nfts.is_empty() { accounts } else { pair("state", &accounts, &self.nfts.root()) };
         let voted = self.gov.root().map_or(assets, |g| pair("state-gov", &assets, &g));
-        self.locks.root().map_or(voted, |l| pair("state-lock", &voted, &l))
+        let locked = self.locks.root().map_or(voted, |l| pair("state-lock", &voted, &l));
+        self.mining.root().map_or(locked, |m| pair("state-mining", &locked, &m))
     }
 }
 
@@ -199,6 +227,7 @@ mod tests {
                 nft: None,
                 gov: None,
                 lock: None,
+                mine: None,
             }
             .sign(&a)
         };

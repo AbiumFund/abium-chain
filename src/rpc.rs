@@ -5,12 +5,14 @@ use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash, PublicKey};
 use crate::lock::Lock;
+use crate::mining::{self, Mining, POOL};
 use crate::nft::{Copy, Edition, Item, Items, NftOp};
 use crate::state::TxError;
 use crate::types::{fmt_abm, Block, SignedTx};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
@@ -123,13 +125,33 @@ fn op_json(t: &SignedTx, c: &Chain) -> Value {
     json!({ "action": op.kind(), "id": if *op == NftOp::Seal { Value::Null } else { json!(to_hex(&id)) }, "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
 }
 
-pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
+/// What a miner needs to know, and what the pool looks like.
+fn mining_json(c: &Chain) -> Value {
+    let (m, pool, now) = (c.state.mining(), c.state.get(&POOL).balance, c.state.now());
+    let (reward, difficulty) = (Mining::reward(pool), m.difficulty(now));
     json!({
-        "id": to_hex(&t.id()), "from": t.tx.sender().to_string(), "to": t.tx.to.to_string(),
-        "amount": t.tx.amount.to_string(), "amountAbm": fmt_abm(t.tx.amount), "fee": t.tx.fee.to_string(), "feeAbm": fmt_abm(t.tx.fee),
+        "active": reward > c.suggested_fee(), "pool": POOL.to_string(), "poolAbm": fmt_abm(pool), "share": mining::SHARE as u64,
+        "reward": reward.to_string(), "rewardAbm": fmt_abm(reward), "paidAbm": fmt_abm(m.paid()), "count": m.count(),
+        "seed": to_hex(m.seed()), "difficulty": difficulty, "intervalMs": m.interval_ms(), "memoryKiB": mining::MEMORY_KIB,
+        // attempts per second of all miners together, estimated from the difficulty
+        "hashrate": if m.count() == 0 { 0.0 } else { difficulty as f64 * 1000.0 / m.interval_ms() as f64 },
+        "lastTime": (m.count() > 0).then(|| m.last_ms()), "chainId": c.genesis.chain_id, "fee": c.suggested_fee().to_string(),
+    })
+}
+
+pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
+    let id = t.id();
+    // a reward comes from the pool. The key that signed the proof only did the work
+    let from = if t.tx.mine.is_some() { POOL } else { t.tx.sender() };
+    let reward = c.reward_of(&id);
+    let amount = reward.map_or(t.tx.amount, |r| r - t.tx.fee);
+    json!({
+        "id": to_hex(&id), "from": from.to_string(), "to": t.tx.to.to_string(),
+        "amount": amount.to_string(), "amountAbm": fmt_abm(amount), "fee": t.tx.fee.to_string(), "feeAbm": fmt_abm(t.tx.fee),
         "nonce": t.tx.nonce, "memo": String::from_utf8_lossy(&t.tx.memo), "timestamp": t.tx.timestamp_ms, "nft": op_json(t, c),
         "governance": t.tx.gov.map(|g| json!({ "action": g.kind(), "key": to_hex(&g.key.0), "address": g.key.address().to_string() })),
         "lock": t.tx.lock.map(|l| json!({ "amountAbm": fmt_abm(l.amount), "start": l.start, "cliff": l.cliff, "end": l.end })),
+        "mining": t.tx.mine.map(|p| json!({ "signer": t.tx.sender().to_string(), "seed": to_hex(&p.seed), "counter": p.counter.to_string(), "rewardAbm": reward.map(fmt_abm) })),
         "status": if loc.is_some() { "confirmed" } else { "pending" },
         "block": loc.map(|l| l.height), "index": loc.map(|l| l.index),
         "blockTime": loc.and_then(|l| c.meta(l.height)).map(|m| m.timestamp_ms),
@@ -186,12 +208,36 @@ fn status(c: &Chain) -> Value {
     })
 }
 
+/// Proofs of work that are being checked. Each takes milliseconds and 16 MiB, so only a few at a time.
+static PROOFS: AtomicUsize = AtomicUsize::new(0);
+const MAX_PROOFS: usize = 3;
+
+/// Checks the work of a proof without holding up the chain. Everything cheap comes first.
+fn check_work(chain: &Shared, t: &SignedTx) -> Result<(), RpcErr> {
+    let refuse = |e: String| RpcErr(-32000, e);
+    let (mining, now) = {
+        let c = read(chain);
+        c.check_proof(t).map_err(|e| refuse(e.to_string()))?;
+        (c.state.mining().clone(), c.state.now())
+    };
+    if PROOFS.fetch_add(1, Ordering::SeqCst) >= MAX_PROOFS {
+        PROOFS.fetch_sub(1, Ordering::SeqCst);
+        return Err(refuse("busy with other proofs of work, try again".into()));
+    }
+    let r = mining.check_work(&t.tx, now);
+    PROOFS.fetch_sub(1, Ordering::SeqCst);
+    r.map_err(|e| refuse(e.to_string()))
+}
+
 /// The only request that changes something. Decoding and the signature come before the lock, so that junk holds up nobody.
 fn send_tx(chain: &Shared, p: &[Value]) -> R {
     let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("expected a signed transaction in hex"))?;
     let t = SignedTx::decode(&raw).map_err(|e| invalid(e.to_string()))?;
     if !t.verify_signature() {
         return Err(RpcErr(-32000, TxError::BadSignature.to_string()));
+    }
+    if t.tx.mine.is_some() {
+        check_work(chain, &t)?;
     }
     let id = write(chain).submit_verified(t).map_err(|e| RpcErr(-32000, e.to_string()))?;
     Ok(json!(to_hex(&id)))
@@ -222,6 +268,7 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         }
         "abm_height" => Ok(json!(c.height())),
         "abm_validators" => Ok(validators_json(&c)),
+        "abm_mining" => Ok(mining_json(&c)),
         // Every address with locked coins: [limit, offset]
         "abm_locks" => {
             let now = c.state.now();

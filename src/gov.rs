@@ -265,6 +265,7 @@ mod tests {
                 nft: None,
                 gov: Some(op),
                 lock: None,
+                mine: None,
             }
             .sign(k)
         }
