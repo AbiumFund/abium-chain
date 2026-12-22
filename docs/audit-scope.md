@@ -14,6 +14,7 @@ A Byzantine fault tolerant blockchain that transfers one coin, records who owns 
 |---|---|---|
 | 1 | `consensus.rs`, `guard.rs` | Can two blocks become final at one height with fewer than n/3 dishonest validators, including crashes and restarts? Can the network stop for good? |
 | 1 | `gov.rs` | Can the validator set change without more than 2/3 of the votes or before the delay? Can two honest nodes disagree about the set? Can a change stop the network? |
+| 1 | `lock.rs` | Can locked coins be spent before their time, by the owner, by validators, through fees or through the queue? Can a lock harm anyone but its owner? |
 | 1 | `state.rs`, `types.rs`, `codec.rs`, `crypto.rs` | Can ABM be created, lost or moved without the owner's signature? Is every encoding unique? |
 | 1 | `chain.rs`, `store.rs`, `fee.rs` | Can two honest nodes disagree about validity? What happens after a crash at any moment? Is the step from blocks of version 1 to version 2 safe? |
 | 2 | `nft.rs` | Can an item be taken, copied or bought at another price? Is a sealed creator really without power? |
@@ -31,7 +32,7 @@ Out of scope: `crypto::pq` (an experiment that nothing uses), the website, the o
 | An RPC endpoint that a full node follows | lie, lag, stay silent | make the full node accept a false block |
 | The network | lose, delay, reorder and repeat messages, read all traffic | cause two final blocks at one height |
 | Fewer than n/3 validators | sign contradicting votes, propose nonsense, stay silent, censor in their own turn | create a fork, stop the network for good, change the validator set, move ABM of others |
-| More than 2/3 of the validators acting together | censor, stop the network, change the validator set, sign a second history | move ABM without the owner's key, create ABM in the eyes of full nodes |
+| More than 2/3 of the validators acting together | censor, stop the network, change the validator set, sign a second history, date blocks ahead | move ABM without the owner's key, create ABM or open a lock early in the eyes of full nodes |
 | Someone with a copy of a key file | try passwords | learn the key without the password |
 
 We assume that Ed25519, BLAKE3, Argon2id and ChaCha20-Poly1305 are sound, that clocks of honest validators differ by less than 10 seconds, and that a validator key runs in one place only.

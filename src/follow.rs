@@ -13,6 +13,9 @@ use std::time::Duration;
 
 /// Matches the limit of `abm_getRawBlocks`.
 const BATCH: u64 = 100;
+/// How far ahead of our clock a block may be dated. Validators allow each other 10 seconds; the rest is for clocks of
+/// full nodes that are a little off.
+const MAX_AHEAD_MS: u64 = 5 * 60 * 1000;
 
 pub fn run(chain: Shared, urls: Vec<String>) {
     let mut i = 0;
@@ -62,6 +65,7 @@ fn step(chain: &Shared, url: &str, checked: &mut bool) -> Result<usize, String> 
         let raw = v.as_str().and_then(from_hex).ok_or("unexpected response")?;
         blocks.push(Block::decode(&raw).map_err(|e| e.to_string())?);
     }
+    not_from_the_future(&mut blocks, rpc::now_ms())?;
     let mut c = rpc::write(chain);
     // a validator gets blocks from its peers as well: skip those that have arrived meanwhile
     let have = c.height();
@@ -70,4 +74,54 @@ fn step(chain: &Shared, url: &str, checked: &mut bool) -> Result<usize, String> 
         c.connect_batch(&blocks).map_err(|e| format!("rejected: {e}"))?;
     }
     Ok(blocks.len())
+}
+
+/// Keeps the blocks whose time has come. Locked coins and votes on the validators wait for the time in the blocks, so
+/// validators acting together could end any waiting period by moving that time ahead. Nodes that follow do not go along:
+/// they stop before such a block and say so.
+fn not_from_the_future(blocks: &mut Vec<Block>, now: u64) -> Result<(), String> {
+    let limit = now.saturating_add(MAX_AHEAD_MS);
+    let Some(i) = blocks.iter().position(|b| b.header.timestamp_ms > limit) else { return Ok(()) };
+    if i == 0 {
+        let h = &blocks[0].header;
+        let ahead = (h.timestamp_ms - now) / 1000;
+        return Err(format!("block {} is dated {ahead} seconds ahead and is not accepted before its time. Check the clock of this computer; if it is right, the validators have moved the time of the chain", h.height));
+    }
+    blocks.truncate(i);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Keypair;
+    use crate::types::{Header, BLOCK_VERSION};
+
+    #[test]
+    fn blocks_from_the_future_wait() {
+        let now = 1_800_000_000_000;
+        let block = |height, timestamp_ms| {
+            let (proposer, root) = (Keypair::generate().public(), [0; 32]);
+            let header = Header {
+                version: BLOCK_VERSION,
+                chain_id: 1,
+                height,
+                prev: root,
+                timestamp_ms,
+                tx_root: root,
+                state_root: root,
+                tx_count: 0,
+                proposer,
+            };
+            Block { header, sig: [0; 64], txs: vec![], commit: vec![] }
+        };
+        let mut b = vec![block(1, now - 1), block(2, now + MAX_AHEAD_MS), block(3, now + MAX_AHEAD_MS + 1), block(4, now)];
+        not_from_the_future(&mut b, now).unwrap();
+        assert_eq!(b.len(), 2, "everything after a block from the future waits as well");
+        let mut b = vec![block(3, now + 4 * 365 * 86_400_000)];
+        assert!(not_from_the_future(&mut b, now).unwrap_err().contains("moved the time"));
+        assert!(not_from_the_future(&mut b, now + 4 * 365 * 86_400_000).is_ok(), "its time has come");
+        assert!(not_from_the_future(&mut vec![block(1, u64::MAX)], now).is_err());
+        assert!(not_from_the_future(&mut vec![], now).is_ok());
+    }
 }

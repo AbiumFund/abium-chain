@@ -1,8 +1,9 @@
-//! Network state: balances and nonces of accounts, NFTs, the validator set, and the rules for executing transactions.
+//! Network state: balances and nonces of accounts, locked coins, NFTs, the validator set, and the rules for executing transactions.
 
 use crate::codec::Writer;
 use crate::crypto::{hash, Address, Hash};
 use crate::gov::{Change, Governance};
+use crate::lock::Locks;
 use crate::nft::Items;
 use crate::types::{fmt_abm, merkle_root, SignedTx, Transaction};
 use std::collections::HashMap;
@@ -25,6 +26,7 @@ pub enum TxError {
     SelfTransfer,
     Nft(&'static str),
     Governance(&'static str),
+    Lock(&'static str),
 }
 impl fmt::Display for TxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -36,7 +38,7 @@ impl fmt::Display for TxError {
             TxError::Insufficient { have, need } => write!(f, "not enough funds: {} ABM available, {} ABM needed", fmt_abm(*have), fmt_abm(*need)),
             TxError::Overflow => write!(f, "amount overflow"),
             TxError::SelfTransfer => write!(f, "transfer to the same address"),
-            TxError::Nft(s) | TxError::Governance(s) => write!(f, "{s}"),
+            TxError::Nft(s) | TxError::Governance(s) | TxError::Lock(s) => write!(f, "{s}"),
         }
     }
 }
@@ -46,6 +48,9 @@ pub struct State {
     accounts: HashMap<Address, Account>,
     nfts: Items,
     gov: Governance,
+    locks: Locks,
+    /// Time of the last block. Locks are measured by it, so every node gets the same answer.
+    now: u64,
 }
 
 impl State {
@@ -56,6 +61,16 @@ impl State {
         let acc = self.accounts.entry(a).or_default();
         acc.balance = acc.balance.checked_add(v).ok_or(TxError::Overflow)?;
         Ok(())
+    }
+    /// What the address can spend now: the balance without the coins it has locked.
+    pub fn available(&self, a: &Address) -> u128 {
+        self.get(a).balance.saturating_sub(self.locks.held(a, self.now))
+    }
+    pub fn locks(&self) -> &Locks {
+        &self.locks
+    }
+    pub fn now(&self) -> u64 {
+        self.now
     }
     pub fn nfts(&self) -> &Items {
         &self.nfts
@@ -68,11 +83,12 @@ impl State {
     }
     /// Closes a block after its transactions: changes of the validator set that are due take effect.
     pub fn end_block(&mut self, timestamp_ms: u64) -> Option<Change> {
+        self.now = timestamp_ms;
         self.gov.end_block(timestamp_ms)
     }
-    /// Is the NFT action or the vote of this transaction still possible?
+    /// Is the NFT action, the vote or the lock of this transaction still possible?
     pub fn check_action(&self, t: &Transaction) -> Result<(), TxError> {
-        self.nfts.check(t).and_then(|()| self.gov.check(t))
+        self.nfts.check(t).and_then(|()| self.gov.check(t)).and_then(|()| self.locks.check(t, self.now))
     }
     pub fn accounts(&self) -> usize {
         self.accounts.len()
@@ -94,16 +110,17 @@ impl State {
             return Err(TxError::FeeTooLow { min: min_fee });
         }
         let from = t.tx.sender();
-        if from == t.tx.to && t.tx.nft.is_none() && t.tx.gov.is_none() {
+        if from == t.tx.to && t.tx.nft.is_none() && t.tx.gov.is_none() && t.tx.lock.is_none() {
             return Err(TxError::SelfTransfer);
         }
         let acc = self.get(&from);
         if t.tx.nonce != acc.nonce {
             return Err(TxError::BadNonce { expected: acc.nonce, got: t.tx.nonce });
         }
-        let need = t.tx.amount.checked_add(t.tx.fee).ok_or(TxError::Overflow)?;
-        if acc.balance < need {
-            return Err(TxError::Insufficient { have: acc.balance, need });
+        let need = t.tx.takes().ok_or(TxError::Overflow)?;
+        let have = self.available(&from);
+        if have < need {
+            return Err(TxError::Insufficient { have, need });
         }
         self.check_action(&t.tx)?;
         if verify_sig && !t.verify_signature() {
@@ -129,6 +146,7 @@ impl State {
         self.credit(proposer, t.tx.fee)?;
         self.nfts.apply(&t.tx);
         self.gov.apply(&t.tx);
+        self.locks.apply(&t.tx, self.now);
         Ok(())
     }
 
@@ -150,9 +168,10 @@ impl State {
             w.fixed(a).fixed(b);
             hash(domain, &w.finish())
         };
-        // without NFTs, and before the first vote, the root is the same as before they existed
+        // without NFTs, and before the first vote and the first lock, the root is the same as before they existed
         let assets = if self.nfts.is_empty() { accounts } else { pair("state", &accounts, &self.nfts.root()) };
-        self.gov.root().map_or(assets, |g| pair("state-gov", &assets, &g))
+        let voted = self.gov.root().map_or(assets, |g| pair("state-gov", &assets, &g));
+        self.locks.root().map_or(voted, |l| pair("state-lock", &voted, &l))
     }
 }
 
@@ -168,8 +187,20 @@ mod tests {
         let mut s = State::default();
         s.credit(a.address(), 10 * UNIT).unwrap();
         let mk = |nonce, amount, fee| {
-            Transaction { chain_id: 1, nonce, from: a.public(), to: b.address(), amount, fee, memo: vec![], timestamp_ms: 0, nft: None, gov: None }
-                .sign(&a)
+            Transaction {
+                chain_id: 1,
+                nonce,
+                from: a.public(),
+                to: b.address(),
+                amount,
+                fee,
+                memo: vec![],
+                timestamp_ms: 0,
+                nft: None,
+                gov: None,
+                lock: None,
+            }
+            .sign(&a)
         };
         let root0 = s.root();
         s.apply(&mk(0, 3 * UNIT, 10), 1, 10, v.address()).unwrap();

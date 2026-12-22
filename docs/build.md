@@ -8,7 +8,7 @@ The result depends on the compiler, the target and the paths. Our releases are b
 
 ```sh
 git clone https://github.com/AbiumFund/abium-chain && cd abium-chain
-git checkout v0.5.1
+git checkout v0.6.0
 docker run --rm -v "$PWD":/build -w /build rust:1.92.0-bookworm cargo build --release --locked
 sha256sum target/release/abium
 ```

@@ -500,6 +500,7 @@ mod tests {
                 timestamp_ms: 0,
                 nft: Some(op),
                 gov: None,
+                lock: None,
             }
             .sign(k)
         }

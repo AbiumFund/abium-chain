@@ -170,6 +170,7 @@ impl Genesis {
             let v = parse_abm(&a.balance).ok_or(format!("invalid amount {}", a.balance))?;
             s.credit(addr, v).map_err(|e| e.to_string())?;
         }
+        s.end_block(self.timestamp_ms);
         Ok(s)
     }
     /// Block 0 is unsigned. Its hash covers the whole genesis, so two networks cannot be confused.
@@ -594,6 +595,7 @@ mod tests {
                     timestamp_ms: 0,
                     nft: None,
                     gov: None,
+                    lock: None,
                 }
                 .sign(&alice);
                 c.submit(t).unwrap();
@@ -634,7 +636,8 @@ mod tests {
         let fee = parse_abm("0.0001").unwrap();
         let id = item_id(&seller.address(), &[7; 32]);
         let tx = |k: &Keypair, nonce, to: Address, amount, fee, nft| {
-            Transaction { chain_id: 7177, nonce, from: k.public(), to, amount, fee, memo: vec![], timestamp_ms: 0, nft, gov: None }.sign(k)
+            Transaction { chain_id: 7177, nonce, from: k.public(), to, amount, fee, memo: vec![], timestamp_ms: 0, nft, gov: None, lock: None }
+                .sign(k)
         };
         let root;
         {
@@ -694,6 +697,56 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Locked coins are out of reach in the queue and in blocks, are released by the time of the blocks, and a restart
+    /// gives the same result.
+    #[test]
+    fn locks_through_queue_blocks_and_restart() {
+        use crate::lock::Lock;
+        let (v, a, b) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let dir = tmp("lock");
+        let g = genesis_for(&v, &a.address());
+        let (t0, fee) = (g.timestamp_ms, parse_abm("0.0001").unwrap());
+        let tx = |nonce, to, amount, lock| {
+            Transaction { chain_id: 7177, nonce, from: a.public(), to, amount, fee, memo: vec![], timestamp_ms: 0, nft: None, gov: None, lock }
+                .sign(&a)
+        };
+        let (total, me) = (Chain::open(&dir, g.clone()).unwrap().state.get(&a.address()).balance, a.address());
+        let l = Lock { amount: total / 2, start: t0, cliff: t0 + 10_000, end: t0 + 20_000 };
+        let locked;
+        {
+            let mut c = Chain::open(&dir, g.clone()).unwrap();
+            c.submit(tx(0, me, 0, Some(l))).unwrap();
+            // the queue already counts the lock that is still waiting, although each of the two could be paid alone
+            assert!(matches!(c.submit(tx(1, b.address(), total / 2, None)), Err(ChainError::Pool(PoolError::Unfunded))));
+            c.submit(tx(1, b.address(), total / 2 - 2 * fee, None)).unwrap();
+            assert_eq!(c.produce(&v, t0 + 1000).unwrap().unwrap().txs.len(), 2);
+            assert_eq!(c.state.available(&me), 0);
+            assert_eq!(c.state.get(&me).balance, total / 2);
+            assert!(c.submit(tx(2, b.address(), 1, None)).is_err(), "not even the fee can be paid");
+            locked = c.state.root();
+        }
+        {
+            let mut c = Chain::open(&dir, g.clone()).unwrap();
+            assert_eq!((c.state.root(), c.state.available(&me)), (locked, 0));
+            c.produce(&v, t0 + 15_000).unwrap().unwrap();
+            assert_eq!(c.state.available(&me), total / 2 - total / 8, "three quarters of the term are over");
+            c.submit(tx(2, b.address(), total / 5, None)).unwrap();
+            // a block that spends more than is released is refused, whoever signs it
+            let mut greedy = c.build_block(&v, t0 + 16_000);
+            greedy.txs = vec![tx(2, b.address(), total / 2 - fee, None)];
+            greedy.header.tx_root = merkle_root(&[greedy.txs[0].id()]);
+            greedy.sig = v.sign(&greedy.header.hash());
+            assert!(c.connect(&greedy, true).is_err());
+            assert_eq!(c.produce(&v, t0 + 16_000).unwrap().unwrap().txs.len(), 1);
+            c.produce(&v, t0 + 20_000).unwrap().unwrap();
+            assert_eq!(c.state.available(&me), c.state.get(&me).balance);
+        }
+        let c = Chain::open(&dir, g).unwrap();
+        assert_eq!(c.state.now(), t0 + 20_000);
+        assert_eq!(c.state.total_supply(), c.supply);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Load raises the fee, a cheap transfer waits in the queue and passes once the load drops; a restart gives the same result.
     #[test]
     fn fee_follows_load_and_replays() {
@@ -715,6 +768,7 @@ mod tests {
                 timestamp_ms: 0,
                 nft: None,
                 gov: None,
+                lock: None,
             }
             .sign(k)
         };
@@ -782,6 +836,7 @@ mod tests {
                             timestamp_ms: 0,
                             nft: None,
                             gov: None,
+                            lock: None,
                         }
                         .sign(k),
                     )
@@ -884,6 +939,7 @@ mod tests {
                         timestamp_ms: 0,
                         nft: None,
                         gov: None,
+                        lock: None,
                     }
                     .sign(&alice),
                 )

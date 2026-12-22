@@ -721,6 +721,7 @@ mod tests {
             timestamp_ms: 0,
             nft: None,
             gov: None,
+            lock: None,
         }
         .sign(from)
     }
@@ -884,6 +885,7 @@ mod tests {
             timestamp_ms: 0,
             nft: None,
             gov: Some(crate::gov::GovOp { key, add, withdraw: false }),
+            lock: None,
         }
         .sign(by);
         net.submit_all(t);

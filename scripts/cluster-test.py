@@ -16,6 +16,7 @@ BASE = int(os.environ.get("BASE_PORT", "19200"))
 DIR = tempfile.mkdtemp(prefix="abium-cluster-")
 VALIDATORS, FOLLOWER, NEWCOMER = [1, 2, 3, 4], 5, 6
 DELAY_MS = 4000
+LOCK_MS = 30000
 procs = {}
 
 
@@ -132,6 +133,17 @@ def main():
     paid = lambda i: float(rpc(i, "abm_getAccount", address[1])["balanceAbm"]) >= 2.5
     wait("a transfer sent through the full node reaches every node", 15, lambda: all(map(paid, VALIDATORS + [FOLLOWER])))
 
+    owner = ("--key", "k5.json", "--pass-file", "pass.txt", "--rpc", f"http://127.0.0.1:{rpc_port(FOLLOWER)}")
+    account = lambda i: rpc(i, "abm_getAccount", address[5])
+    end = int(time.time() * 1000) + LOCK_MS
+    terms = ("lock", "--amount", "999000", "--end", str(end), "--cliff", str(end), *owner)
+    if "Nothing has been sent" not in cli(*terms) or account(1)["locks"]:
+        raise SystemExit("FAILED: a lock without --yes was sent")
+    cli(*terms, "--yes")
+    wait("the owner locks coins and every node knows", 15, lambda: all(account(i)["lockedAbm"] == "999000" for i in VALIDATORS + [FOLLOWER]))
+    if subprocess.run([BIN, "transfer", *owner, "--to", address[1], "--amount", "1000"], cwd=DIR, capture_output=True).returncode == 0:
+        raise SystemExit("FAILED: locked coins were spent")
+
     crash(3)
     h = height(1)
     wait("the network goes on without one validator", 30, lambda: height(1) >= h + 3)
@@ -152,6 +164,13 @@ def main():
     for i in VALIDATORS:
         start(i)
     wait("the network recovers after all validators crash at once", 30, lambda: min(map(height, VALIDATORS + [FOLLOWER])) >= h + 5)
+
+    if time.time() * 1000 < end - 2000 and any(account(i)["lockedAbm"] != "999000" for i in VALIDATORS + [FOLLOWER]):
+        raise SystemExit("FAILED: the crash has opened a lock")
+    wait("the coins are released on time", LOCK_MS / 1000 + 5, lambda: all(account(i)["lockedAbm"] == "0" for i in VALIDATORS + [FOLLOWER]))
+    if time.time() * 1000 < end:
+        raise SystemExit("FAILED: the coins were released too early")
+    cli("transfer", *owner, "--to", address[1], "--amount", "1000")
 
     second = subprocess.run([BIN, "run", "--data", "node1", "--genesis", "genesis.json", "--rpc", f"127.0.0.1:{rpc_port(9)}"], cwd=DIR, capture_output=True, text=True, timeout=10)
     if second.returncode == 0 or "another node" not in second.stderr:

@@ -1,5 +1,12 @@
 # Changes
 
+## 0.6.0
+
+- **Vesting.** Owners can lock their own coins with a start, a cliff and an end. Nobody can shorten or cancel a lock: not the owner, not the validators. New command: `abium lock`. New RPC method: `abm_locks`; `abm_getAccount` returns the available and the locked amount.
+- Full nodes refuse blocks that are dated more than 5 minutes ahead. Without this, validators acting together could end a lock or the delay of a vote early.
+
+Nodes of version 0.5 stop at the first lock. Please update.
+
 ## 0.5.1
 
 - `--follow` and `--rpc` accept `https://` addresses. Certificates are always checked.

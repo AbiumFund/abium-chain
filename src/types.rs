@@ -3,6 +3,7 @@
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
 use crate::gov::GovOp;
+use crate::lock::Lock;
 use crate::nft::NftOp;
 
 /// 1 ABM = 10^18 base units.
@@ -18,6 +19,8 @@ pub const TX_VERSION: u8 = 1;
 pub const TX_VERSION_NFT: u8 = 2;
 /// Votes of validators on the validator set, in the same form.
 pub const TX_VERSION_GOV: u8 = 3;
+/// Coins that the sender locks until later, in the same form.
+pub const TX_VERSION_LOCK: u8 = 4;
 pub const BLOCK_VERSION: u8 = 2;
 /// The first blocks of mainnet: made by its only validator, whose signature on the block is all there is. No votes.
 pub const BLOCK_VERSION_SOLO: u8 = 1;
@@ -35,12 +38,15 @@ pub struct Transaction {
     pub timestamp_ms: u64,
     pub nft: Option<NftOp>,
     pub gov: Option<GovOp>,
+    pub lock: Option<Lock>,
 }
 
 impl Transaction {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(if self.gov.is_some() {
+        w.u8(if self.lock.is_some() {
+            TX_VERSION_LOCK
+        } else if self.gov.is_some() {
             TX_VERSION_GOV
         } else if self.nft.is_some() {
             TX_VERSION_NFT
@@ -61,10 +67,17 @@ impl Transaction {
         if let Some(op) = &self.gov {
             op.write(&mut w);
         }
+        if let Some(op) = &self.lock {
+            op.write(&mut w);
+        }
         w.finish()
     }
     pub fn sender(&self) -> Address {
         self.from.address()
+    }
+    /// Everything the sender can no longer spend afterwards: amount, fee and coins that are being locked.
+    pub fn takes(&self) -> Option<u128> {
+        self.amount.checked_add(self.fee)?.checked_add(self.lock.map_or(0, |l| l.amount))
     }
     pub fn sign(self, key: &Keypair) -> SignedTx {
         let sig = key.sign(&hash("tx-sign", &self.signing_bytes()));
@@ -92,7 +105,7 @@ impl SignedTx {
     }
     pub fn read(r: &mut Reader) -> Result<Self, DecodeError> {
         let version = r.u8()?;
-        if !(TX_VERSION..=TX_VERSION_GOV).contains(&version) {
+        if !(TX_VERSION..=TX_VERSION_LOCK).contains(&version) {
             return Err(DecodeError("unknown transaction version"));
         }
         let tx = Transaction {
@@ -106,6 +119,7 @@ impl SignedTx {
             timestamp_ms: r.u64()?,
             nft: if version == TX_VERSION_NFT { Some(NftOp::read(r)?) } else { None },
             gov: if version == TX_VERSION_GOV { Some(GovOp::read(r)?) } else { None },
+            lock: if version == TX_VERSION_LOCK { Some(Lock::read(r)?) } else { None },
         };
         Ok(SignedTx { tx, sig: r.fixed()? })
     }
@@ -299,6 +313,7 @@ mod tests {
             timestamp_ms: 1,
             nft: None,
             gov: None,
+            lock: None,
         }
         .sign(k)
     }

@@ -10,6 +10,7 @@
 //!                  a future validator:       the same with --follow https://node/rpc, it starts signing when the others have voted it in
 //!   abium transfer --key key.json --pass-file pass.txt --to abm1… --amount 1.5 [--fee 0.0001] [--memo text] [--rpc http://127.0.0.1:8645]
 //!   abium vote     --key key.json --pass-file pass.txt --add KEY | --remove KEY [--withdraw] [--rpc http://127.0.0.1:8645]
+//!   abium lock     --key key.json --pass-file pass.txt --amount 1000 --end 2030-12-31 [--start DATE] [--cliff DATE] [--yes] [--rpc http://127.0.0.1:8645]
 //!   abium validators [--rpc http://127.0.0.1:8645]
 //!   abium status   [--rpc http://127.0.0.1:8645]
 //!   abium bench    [--txs 20000]
@@ -26,6 +27,7 @@ mod fuzz;
 pub mod gov;
 pub mod guard;
 pub mod keystore;
+mod lock;
 pub mod mempool;
 pub mod net;
 pub mod nft;
@@ -236,6 +238,7 @@ fn cmd_transfer(a: &Args) -> Result<(), String> {
         timestamp_ms: rpc::now_ms(),
         nft: None,
         gov: None,
+        lock: None,
     }
     .sign(&key);
     let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
@@ -268,10 +271,58 @@ fn cmd_vote(a: &Args) -> Result<(), String> {
         timestamp_ms: rpc::now_ms(),
         nft: None,
         gov: Some(op),
+        lock: None,
     }
     .sign(&key);
     let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
     println!("Vote sent: {} {}\nTransaction: {}", op.kind(), who.address(), id.as_str().unwrap_or(""));
+    Ok(())
+}
+
+/// Locks coins of the own address. It cannot be undone, so without --yes it only shows what would happen.
+fn cmd_lock(a: &Args) -> Result<(), String> {
+    let url = a.get("rpc").unwrap_or("http://127.0.0.1:8645");
+    let key = load_key(a)?;
+    let amount = parse_abm(a.need("amount")?).ok_or("invalid amount")?;
+    let time = |name: &str, s: &str| lock::parse_time(s).ok_or(format!("--{name}: expected a date like 2030-12-31"));
+    let end = time("end", a.need("end")?)?;
+    let start = a.get("start").map_or(Ok(rpc::now_ms()), |s| time("start", s))?;
+    let cliff = a.get("cliff").map_or(Ok(start), |s| time("cliff", s))?;
+    let l = lock::Lock { amount, start, cliff, end };
+    if !(start <= cliff && cliff <= end) {
+        return Err("the dates must be in order: start, cliff, end".into());
+    }
+    let info = client::call(url, "abm_chainInfo", json!([]))?;
+    let fee = parse_abm(info["min_fee"].as_str().unwrap_or("0.0001")).ok_or("invalid fee")?;
+    println!("Address: {}\nLocked:  {} ABM", key.address(), fmt_abm(amount));
+    if cliff > start && cliff < end {
+        println!("{}: the first {} ABM are released", lock::show_time(cliff), fmt_abm(amount - l.held(cliff)));
+    }
+    if cliff < end {
+        println!("{}: from here on, the rest is released evenly with every block", lock::show_time(cliff));
+    }
+    println!("{}: everything is released", lock::show_time(end));
+    if a.get("yes").is_none() {
+        println!("\nNothing has been sent. Nobody can shorten or cancel a lock, not even you. If all of this is right, add --yes.");
+        return Ok(());
+    }
+    let acc = client::call(url, "abm_getAccount", json!([key.address().to_string()]))?;
+    let tx = Transaction {
+        chain_id: info["chain_id"].as_u64().ok_or("no chain_id in the reply")? as u32,
+        nonce: acc["pendingNonce"].as_u64().unwrap_or(0),
+        from: key.public(),
+        to: key.address(),
+        amount: 0,
+        fee,
+        memo: vec![],
+        timestamp_ms: rpc::now_ms(),
+        nft: None,
+        gov: None,
+        lock: Some(l),
+    }
+    .sign(&key);
+    let id = client::call(url, "abm_sendTx", json!([to_hex(&tx.encode())]))?;
+    println!("Transaction: {}", id.as_str().unwrap_or(""));
     Ok(())
 }
 
@@ -320,6 +371,7 @@ fn cmd_bench(a: &Args) -> Result<(), String> {
                 timestamp_ms: 0,
                 nft: None,
                 gov: None,
+                lock: None,
             }
             .sign(k)
         })
@@ -361,6 +413,7 @@ fn main() {
         "run" => cmd_run(&a),
         "transfer" => cmd_transfer(&a),
         "vote" => cmd_vote(&a),
+        "lock" => cmd_lock(&a),
         "status" => cmd_show(&a, "abm_status"),
         "validators" => cmd_show(&a, "abm_validators"),
         "bench" => cmd_bench(&a),

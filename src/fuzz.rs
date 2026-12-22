@@ -9,6 +9,7 @@ use crate::codec::{to_hex, DecodeError};
 use crate::consensus::{sign_vote, Kind, Msg, Proposal};
 use crate::crypto::{Address, Keypair, PublicKey};
 use crate::gov::GovOp;
+use crate::lock::Lock;
 use crate::net::Wire;
 use crate::nft::NftOp;
 use crate::rpc;
@@ -85,6 +86,7 @@ fn transactions(k: &Keypair) -> Vec<SignedTx> {
         timestamp_ms: 9,
         nft: None,
         gov: None,
+        lock: None,
     };
     let (id, name) = ([5; 32], String::from("Genesis"));
     let ops = [
@@ -101,6 +103,8 @@ fn transactions(k: &Keypair) -> Vec<SignedTx> {
     let gov = [(true, false), (false, false), (true, true), (false, true)].map(|(add, withdraw)| GovOp { key: PublicKey([3; 32]), add, withdraw });
     let mut out = vec![base.clone().sign(k)];
     out.extend(ops.into_iter().map(|op| Transaction { nft: Some(op), memo: vec![], ..base.clone() }.sign(k)));
+    let lock = Lock { amount: 5 * UNIT, start: 1, cliff: 2, end: 9_000_000 };
+    out.push(Transaction { lock: Some(lock), memo: vec![], ..base.clone() }.sign(k));
     out.extend(gov.into_iter().map(|op| Transaction { gov: Some(op), memo: vec![], ..base.clone() }.sign(k)));
     out
 }
@@ -233,6 +237,7 @@ fn fuzz_rpc() {
             timestamp_ms: 9,
             nft: None,
             gov: None,
+            lock: None,
         }
         .sign(&k),
     )

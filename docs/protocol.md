@@ -28,7 +28,7 @@ An address is the first 20 bytes of `H("address", public key)`. As text: `abm1`,
 
 The signature is Ed25519 over `H("tx-sign", fields)`, verified strictly (no weak keys, no malleability). An encoded transfer is the fields followed by the 64-byte signature, and its id is `H("tx", encoded)`.
 
-A transfer is valid if the chain id matches, the nonce equals the sender's nonce, the fee is at least the current minimum, the sender differs from the recipient and the balance covers amount and fee. The fee goes to the validator that built the block.
+A transfer is valid if the chain id matches, the nonce equals the sender's nonce, the fee is at least the current minimum, the sender differs from the recipient and the balance, without [locked coins](#locks-vesting), covers amount and fee. The fee goes to the validator that built the block.
 
 ## NFTs
 
@@ -57,6 +57,21 @@ In actions 6, 7 and 8, number 0 means the next new copy. New copies belong to th
 **Sealing.** A creator with at least one edition can give up all power over the collection, for good. From then on nobody, the creator included, can issue anything else under this address, change the price of new copies, take them off sale or give them away. New copies stay on sale at the last price until the edition is sold out, and the price goes to the creator's address. Owners of copies are not affected.
 
 Action 9 needs a node of version 0.5.0 (mainnet: 0.1.3), actions 5 to 8 version 0.4.0 (mainnet: 0.1.2), actions 1 to 4 version 0.3.0 (mainnet: 0.1.1). An older node cannot read a newer action and stops at the first block that contains one.
+
+## Locks (vesting)
+
+A lock has version = 4 and the fields of a transfer to the own address with amount 0 and an empty memo. After the time come the action (1), always 1, the amount to lock (16) and three times in ms: start, cliff and end (8 each).
+
+- Locked coins stay on the address and in its balance, but cannot be spent: not for transfers, purchases, fees or another lock.
+- Until the cliff everything is locked. From then on `amount × (end − now) / (end − start)` is locked, rounded up. So the cliff releases at once what has built up since the start, and the rest follows with every block until the end. *Now* is the time of the last block.
+- **A lock is final.** No action shortens or cancels it, for nobody, and votes of validators cannot touch it. Everybody can lock only their own coins, so nobody can freeze the address of somebody else. Sending coins to an address that is locked is possible, and those coins are free.
+- start ≤ cliff ≤ end, the end lies in the future and at most 20 years away. An address has at most 10 locks that have not run out.
+
+A transfer is valid if it can be paid from the coins that are not locked. After the first lock the state root becomes `H("state-lock", state root ‖ lock root)`, on top of the root with NFTs and votes. The lock root is a Merkle tree over the addresses with locks, sorted: `H("lock", address ‖ count ‖ locks)`, each lock as amount (16), start, cliff and end (8 each). Locks that have run out are removed when the address locks again.
+
+**The clock.** Locks and votes wait for the time written in the blocks. Honest validators do not vote for a block more than 10 seconds ahead of their clock, but a majority acting together could move the time. Full nodes do not follow: they refuse a block that is dated more than 5 minutes ahead until its time has come.
+
+Locks need a node of version 0.6.0; mainnet does not have them yet. `abium lock` shows the schedule and sends it with `--yes`, `abm_getAccount` returns `availableAbm`, `lockedAbm` and `locks`, `abm_locks [limit, offset]` lists all addresses with locks.
 
 ## Votes on the validator set
 

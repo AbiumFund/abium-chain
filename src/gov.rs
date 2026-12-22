@@ -264,6 +264,7 @@ mod tests {
                 timestamp_ms: 0,
                 nft: None,
                 gov: Some(op),
+                lock: None,
             }
             .sign(k)
         }

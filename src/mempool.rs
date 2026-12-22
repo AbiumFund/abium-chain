@@ -34,7 +34,7 @@ pub enum PoolError {
 
 /// Everything the transfer takes from the sender.
 fn cost(t: &SignedTx) -> u128 {
-    t.tx.amount.saturating_add(t.tx.fee)
+    t.tx.takes().unwrap_or(u128::MAX)
 }
 
 impl Mempool {
@@ -86,7 +86,7 @@ impl Mempool {
             }
         }
         let queued = queue.into_iter().flatten().filter(|(n, _)| **n != nonce).fold(0u128, |s, (_, id)| s.saturating_add(cost(&self.by_id[id])));
-        if queued.saturating_add(cost(&tx)) > acc.balance {
+        if queued.saturating_add(cost(&tx)) > state.available(&from) {
             return Err(PoolError::Unfunded);
         }
         match old {
@@ -154,13 +154,13 @@ impl Mempool {
     pub fn prune(&mut self, state: &State) {
         let by_id = &mut self.by_id;
         self.by_sender.retain(|addr, q| {
-            let acc = state.get(addr);
+            let (acc, available) = (state.get(addr), state.available(addr));
             let mut spent = 0u128;
             let mut broke = false;
             q.retain(|n, id| {
                 let keep = *n >= acc.nonce && !broke && (*n != acc.nonce || state.check_action(&by_id[id].tx).is_ok()) && {
                     spent = spent.saturating_add(cost(&by_id[id]));
-                    spent <= acc.balance
+                    spent <= available
                 };
                 if !keep {
                     broke |= *n >= acc.nonce;
@@ -180,8 +180,20 @@ mod tests {
     use crate::types::{Transaction, UNIT};
 
     fn mk(k: &Keypair, nonce: u64, amount: u128, fee: u128) -> SignedTx {
-        Transaction { chain_id: 1, nonce, from: k.public(), to: Address([9; 20]), amount, fee, memo: vec![], timestamp_ms: 0, nft: None, gov: None }
-            .sign(k)
+        Transaction {
+            chain_id: 1,
+            nonce,
+            from: k.public(),
+            to: Address([9; 20]),
+            amount,
+            fee,
+            memo: vec![],
+            timestamp_ms: 0,
+            nft: None,
+            gov: None,
+            lock: None,
+        }
+        .sign(k)
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash, PublicKey};
+use crate::lock::Lock;
 use crate::nft::{Copy, Edition, Item, Items, NftOp};
 use crate::state::TxError;
 use crate::types::{fmt_abm, Block, SignedTx};
@@ -74,6 +75,14 @@ fn copy_json(id: &Hash, e: &Edition, serial: u32, c: &Copy) -> Value {
     json!({ "id": to_hex(id), "serial": serial, "supply": e.supply, "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": c.owner.to_string(),
         "price": c.price.to_string(), "priceAbm": fmt_abm(c.price), "forSale": c.price > 0 })
 }
+/// Coins an address has locked, as of the last block.
+fn locks_json(locks: &[Lock], now: u64) -> Value {
+    json!(locks
+        .iter()
+        .filter(|l| l.end > now)
+        .map(|l| json!({ "amountAbm": fmt_abm(l.amount), "lockedAbm": fmt_abm(l.held(now)), "start": l.start, "cliff": l.cliff, "end": l.end }))
+        .collect::<Vec<_>>())
+}
 /// The validators, and every change of the set that is being voted on.
 fn validators_json(c: &Chain) -> Value {
     let g = c.state.governance();
@@ -120,6 +129,7 @@ pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
         "amount": t.tx.amount.to_string(), "amountAbm": fmt_abm(t.tx.amount), "fee": t.tx.fee.to_string(), "feeAbm": fmt_abm(t.tx.fee),
         "nonce": t.tx.nonce, "memo": String::from_utf8_lossy(&t.tx.memo), "timestamp": t.tx.timestamp_ms, "nft": op_json(t, c),
         "governance": t.tx.gov.map(|g| json!({ "action": g.kind(), "key": to_hex(&g.key.0), "address": g.key.address().to_string() })),
+        "lock": t.tx.lock.map(|l| json!({ "amountAbm": fmt_abm(l.amount), "start": l.start, "cliff": l.cliff, "end": l.end })),
         "status": if loc.is_some() { "confirmed" } else { "pending" },
         "block": loc.map(|l| l.height), "index": loc.map(|l| l.index),
         "blockTime": loc.and_then(|l| c.meta(l.height)).map(|m| m.timestamp_ms),
@@ -212,6 +222,19 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         }
         "abm_height" => Ok(json!(c.height())),
         "abm_validators" => Ok(validators_json(&c)),
+        // Every address with locked coins: [limit, offset]
+        "abm_locks" => {
+            let now = c.state.now();
+            let all: Vec<_> = c.state.locks().all().into_iter().filter(|(_, l)| l.iter().any(|l| l.end > now)).collect();
+            let total = all.iter().flat_map(|(_, l)| l.iter()).map(|l| l.held(now)).sum();
+            let mut v = page(
+                &[Value::Null, p.first().cloned().unwrap_or(Value::Null), p.get(1).cloned().unwrap_or(Value::Null)],
+                all,
+                |(a, l)| json!({ "address": a.to_string(), "lockedAbm": fmt_abm(l.iter().map(|l| l.held(now)).sum()), "locks": locks_json(l, now) }),
+            );
+            v["lockedAbm"] = json!(fmt_abm(total));
+            Ok(v)
+        }
         "abm_getBlock" => {
             let full = p.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
             let b = match p.first() {
@@ -242,8 +265,9 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         }
         "abm_getAccount" => {
             let a = addr_param(p.first().ok_or_else(|| invalid("expected an address"))?)?;
-            let acc = c.state.get(&a);
+            let (acc, available) = (c.state.get(&a), c.state.available(&a));
             Ok(json!({ "address": a.to_string(), "balance": acc.balance.to_string(), "balanceAbm": fmt_abm(acc.balance), "nonce": acc.nonce,
+                "availableAbm": fmt_abm(available), "lockedAbm": fmt_abm(acc.balance - available), "locks": locks_json(c.state.locks().of(&a), c.state.now()),
                 "pendingNonce": c.mempool.pending_nonce(&a, &c.state), "txCount": c.address_tx_count(&a),
                 "isValidator": c.validators().iter().any(|v| v.address() == a) }))
         }
