@@ -13,7 +13,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - run: |
+          test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
       - run: docker run --rm -v "$PWD":/build -w /build rust:1.92.0-bookworm cargo build --release --locked
       - run: |
           mkdir dist && cp target/release/abium LICENSE dist/ && cp -r networks dist/
@@ -24,6 +25,7 @@ jobs:
           subject-path: |
             abium-x86_64-linux.tar.gz
             target/release/abium
-      - run: gh release create "$GITHUB_REF_NAME" abium-x86_64-linux.tar.gz SHA256SUMS --title "$GITHUB_REF_NAME" --notes "Changes: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md). Check the build: [docs/build.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/build.md)."
+      - run: |
+          gh release create "$GITHUB_REF_NAME" abium-x86_64-linux.tar.gz SHA256SUMS --title "$GITHUB_REF_NAME" --notes "Changes: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md). Check the build: [docs/build.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/build.md)."
         env:
           GH_TOKEN: ${{ github.token }}
