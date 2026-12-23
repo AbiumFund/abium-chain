@@ -1,6 +1,3 @@
-//! JSON-RPC 2.0 поверх HTTP/1.1 — свой небольшой сервер на стандартной библиотеке.
-//! Методы abm_*: статус, блоки, транзакции, счета, отправка подписанной транзакции.
-
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash};
@@ -19,57 +16,78 @@ pub type Shared = Arc<Mutex<Chain>>;
 const MAX_BODY: usize = 512 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 const WORKERS: usize = 16;
-/// The whole request must arrive within this time, so slow senders cannot hold a worker.
 const REQUEST_TIME: Duration = Duration::from_secs(15);
 
 static STARTED: OnceLock<u64> = OnceLock::new();
 
-pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 }
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
 
 struct RpcErr(i64, String);
 type R = Result<Value, RpcErr>;
-fn invalid(msg: impl Into<String>) -> RpcErr { RpcErr(-32602, msg.into()) }
+fn invalid(msg: impl Into<String>) -> RpcErr {
+    RpcErr(-32602, msg.into())
+}
 
 fn hash_param(v: &Value) -> Result<Hash, RpcErr> {
-    v.as_str().and_then(from_hex).and_then(|b| b.try_into().ok()).ok_or_else(|| invalid("ожидается хеш: 64 hex-символа"))
+    v.as_str()
+        .and_then(from_hex)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| invalid("ожидается хеш: 64 hex-символа"))
 }
 fn addr_param(v: &Value) -> Result<Address, RpcErr> {
     Address::parse(v.as_str().ok_or_else(|| invalid("ожидается адрес abm1…"))?).map_err(invalid)
 }
-fn num_param(v: Option<&Value>, def: u64, max: u64) -> u64 { v.and_then(|x| x.as_u64()).unwrap_or(def).min(max) }
+fn num_param(v: Option<&Value>, def: u64, max: u64) -> u64 {
+    v.and_then(|x| x.as_u64()).unwrap_or(def).min(max)
+}
 
 fn nft_json(id: &Hash, i: &Item) -> Value {
     json!({ "id": to_hex(id), "name": i.name, "content": to_hex(&i.content), "creator": i.creator.to_string(), "owner": i.owner.to_string(),
         "price": i.price.to_string(), "priceAbm": fmt_abm(i.price), "forSale": i.price > 0 })
 }
-/// Тираж целиком. Пока есть новые копии, его цена — это цена следующей.
 fn edition_json(id: &Hash, e: &Edition, all: &Items) -> Value {
     json!({ "id": to_hex(id), "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": e.creator.to_string(),
         "price": e.price.to_string(), "priceAbm": fmt_abm(e.price), "forSale": e.price > 0 && e.sold() < e.supply, "supply": e.supply, "sold": e.sold(),
-        // a sealed creator can never change the price, give copies away or issue anything else
         "sealed": all.is_sealed(&e.creator) })
 }
 fn copy_json(id: &Hash, e: &Edition, serial: u32, c: &Copy) -> Value {
     json!({ "id": to_hex(id), "serial": serial, "supply": e.supply, "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": c.owner.to_string(),
         "price": c.price.to_string(), "priceAbm": fmt_abm(c.price), "forSale": c.price > 0 })
 }
-/// Страница списка: не больше `limit` после пропуска `offset`, и сколько всего.
 fn page<T>(p: &[Value], all: Vec<T>, show: impl Fn(&T) -> Value) -> Value {
-    let (limit, offset) = (num_param(p.get(1), 50, 200) as usize, num_param(p.get(2), 0, 10_000_000) as usize);
+    let (limit, offset) = (
+        num_param(p.get(1), 50, 200) as usize,
+        num_param(p.get(2), 0, 10_000_000) as usize,
+    );
     json!({ "total": all.len(), "items": all.iter().skip(offset).take(limit).map(show).collect::<Vec<_>>() })
 }
 fn op_json(t: &SignedTx, c: &Chain) -> Value {
-    let Some(op) = &t.tx.nft else { return Value::Null };
+    let Some(op) = &t.tx.nft else {
+        return Value::Null;
+    };
     let id = op.id(&t.tx.sender());
-    let name = match op { NftOp::Mint { name, .. } | NftOp::Edition { name, .. } => Some(name.as_str()), _ => c.state.nfts().name(&id) };
+    let name = match op {
+        NftOp::Mint { name, .. } | NftOp::Edition { name, .. } => Some(name.as_str()),
+        _ => c.state.nfts().name(&id),
+    };
     let price = match op {
-        NftOp::Mint { price, .. } | NftOp::Edition { price, .. } | NftOp::List { price, .. } | NftOp::ListCopy { price, .. } => *price,
+        NftOp::Mint { price, .. }
+        | NftOp::Edition { price, .. }
+        | NftOp::List { price, .. }
+        | NftOp::ListCopy { price, .. } => *price,
         NftOp::Buy { .. } | NftOp::BuyCopy { .. } => t.tx.amount,
         NftOp::Give { .. } | NftOp::GiveCopy { .. } | NftOp::Seal => 0,
     };
-    // новая копия получает номер в блоке, до этого его нет
     let serial = c.copy_of(&t.id()).or(op.serial().filter(|n| *n > 0));
-    let supply = match op { NftOp::Edition { supply, .. } => Some(*supply), _ => c.state.nfts().edition(&id).map(|e| e.supply) };
+    let supply = match op {
+        NftOp::Edition { supply, .. } => Some(*supply),
+        _ => c.state.nfts().edition(&id).map(|e| e.supply),
+    };
     json!({ "action": op.kind(), "id": if *op == NftOp::Seal { Value::Null } else { json!(to_hex(&id)) }, "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
 }
 
@@ -96,10 +114,13 @@ fn block_json(b: &Block, full: bool, c: &Chain) -> Value {
     })
 }
 
-/// Загрузка за последнюю минуту в процентах от целевой.
 fn load_pct(c: &Chain) -> f64 {
     let since = now_ms().saturating_sub(60_000);
-    let txs: u64 = (0..=c.height()).rev().map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= since)).map(|m| m.tx_count as u64).sum();
+    let txs: u64 = (0..=c.height())
+        .rev()
+        .map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= since))
+        .map(|m| m.tx_count as u64)
+        .sum();
     let target = crate::fee::TARGET_TXS as f64 * 60_000.0 / c.genesis.block_time_ms.max(1) as f64;
     (txs as f64 / target * 1000.0).round() / 10.0
 }
@@ -107,25 +128,30 @@ fn load_pct(c: &Chain) -> f64 {
 fn status(c: &Chain) -> Value {
     let head = c.head();
     let h = c.height();
-    // среднее время блока и TPS за последние до 100 блоков
     let from = h.saturating_sub(100);
     let (avg, tps) = match (c.meta(from), h > from) {
         (Some(m0), true) => {
             let span = head.timestamp_ms.saturating_sub(m0.timestamp_ms).max(1) as f64 / 1000.0;
-            let txs: u64 = (from + 1..=h).filter_map(|i| c.meta(i)).map(|m| m.tx_count as u64).sum();
+            let txs: u64 = (from + 1..=h)
+                .filter_map(|i| c.meta(i))
+                .map(|m| m.tx_count as u64)
+                .sum();
             (span / (h - from) as f64, txs as f64 / span)
         }
         _ => (0.0, 0.0),
     };
     let day = now_ms().saturating_sub(86_400_000);
-    let txs24h: u64 = (0..=h).rev().map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= day)).map(|m| m.tx_count as u64).sum();
+    let txs24h: u64 = (0..=h)
+        .rev()
+        .map_while(|i| c.meta(i).filter(|m| m.timestamp_ms >= day))
+        .map(|m| m.tx_count as u64)
+        .sum();
     json!({
         "chainId": c.genesis.chain_id, "name": c.genesis.name, "symbol": c.genesis.symbol,
         "height": h, "headHash": to_hex(&head.hash), "headTimestamp": head.timestamp_ms,
         "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
         "accounts": c.state.accounts(), "nfts": c.state.nfts().len(), "nftCopies": c.state.nfts().editions().map(|(_, e)| e.sold() as u64).sum::<u64>(), "supply": c.state.total_supply().to_string(), "supplyAbm": fmt_abm(c.state.total_supply()),
         "minFee": c.suggested_fee().to_string(), "minFeeAbm": fmt_abm(c.suggested_fee()),
-        // комиссия зависит от загрузки: сейчас / минимум сети / во сколько раз выше минимума / загрузка за минуту в % от цели
         "nextFeeAbm": fmt_abm(c.next_fee()), "floorFeeAbm": fmt_abm(c.min_fee), "feeRatio": c.next_fee() as f64 / c.min_fee.max(1) as f64,
         "loadPct": load_pct(c), "targetTps": crate::fee::TARGET_TXS as f64 * 1000.0 / c.genesis.block_time_ms.max(1) as f64, "consensus": "Proof of Authority",
         "validators": c.validators().iter().map(|v| v.address().to_string()).collect::<Vec<_>>(),
@@ -139,14 +165,12 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
     let mut c = chain.lock().unwrap();
     match method {
         "abm_status" => Ok(status(&c)),
-        // min_fee здесь — комиссия, с которой перевод пройдёт сейчас: кошельки берут её отсюда
         "abm_chainInfo" => {
             let mut g = serde_json::to_value(&c.genesis).unwrap();
             g["min_fee"] = json!(fmt_abm(c.suggested_fee()));
             g["floor_fee"] = json!(c.genesis.min_fee);
             Ok(g)
         }
-        // Комиссия и число переводов в последних N блоках, старые первыми
         "abm_feeHistory" => {
             let n = num_param(p.first(), 60, 500);
             let h = c.height();
@@ -179,34 +203,51 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
                 if c.meta(h).is_some_and(|m| m.tx_count > 0) {
                     if let Some(b) = c.block(h) {
                         for (i, t) in b.txs.iter().enumerate().rev() {
-                            if out.len() >= n { break; }
-                            out.push(tx_json(t, Some(TxLoc { height: h, index: i as u32 }), &c));
+                            if out.len() >= n {
+                                break;
+                            }
+                            out.push(tx_json(
+                                t,
+                                Some(TxLoc {
+                                    height: h,
+                                    index: i as u32,
+                                }),
+                                &c,
+                            ));
                         }
                     }
                 }
-                if h == 0 { break; }
+                if h == 0 {
+                    break;
+                }
                 h -= 1;
             }
             Ok(json!(out))
         }
         "abm_getTx" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("нужен id транзакции"))?)?;
-            Ok(c.tx(&id).map_or(Value::Null, |(t, loc)| tx_json(&t, loc, &c)))
+            Ok(c.tx(&id)
+                .map_or(Value::Null, |(t, loc)| tx_json(&t, loc, &c)))
         }
         "abm_getAccount" => {
             let a = addr_param(p.first().ok_or_else(|| invalid("нужен адрес"))?)?;
             let acc = c.state.get(&a);
-            Ok(json!({ "address": a.to_string(), "balance": acc.balance.to_string(), "balanceAbm": fmt_abm(acc.balance), "nonce": acc.nonce,
+            Ok(
+                json!({ "address": a.to_string(), "balance": acc.balance.to_string(), "balanceAbm": fmt_abm(acc.balance), "nonce": acc.nonce,
                 "pendingNonce": c.mempool.pending_nonce(&a, &c.state), "txCount": c.address_tx_count(&a),
-                "isValidator": c.validators().iter().any(|v| v.address() == a) }))
+                "isValidator": c.validators().iter().any(|v| v.address() == a) }),
+            )
         }
         "abm_addressTxs" => {
             let a = addr_param(p.first().ok_or_else(|| invalid("нужен адрес"))?)?;
             let limit = num_param(p.get(1), 20, 100) as usize;
             let offset = num_param(p.get(2), 0, 1_000_000) as usize;
-            Ok(json!(c.address_txs(&a, limit, offset).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
+            Ok(json!(c
+                .address_txs(&a, limit, offset)
+                .iter()
+                .map(|(t, l)| tx_json(t, Some(*l), &c))
+                .collect::<Vec<_>>()))
         }
-        // Транзакции по дням (UTC) за последние N дней: [{ day: "2026-12-20", txs, blocks }]
         "abm_txChart" => {
             let days = num_param(p.first(), 7, 90).max(1);
             let today = now_ms() / 86_400_000;
@@ -216,51 +257,102 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
             loop {
                 let Some(m) = c.meta(h) else { break };
                 let d = m.timestamp_ms / 86_400_000;
-                if d < from { break; }
-                if d <= today && h > 0 { let b = &mut buckets[(d - from) as usize]; b.0 += m.tx_count as u64; b.1 += 1; }
-                if h == 0 { break; }
+                if d < from {
+                    break;
+                }
+                if d <= today && h > 0 {
+                    let b = &mut buckets[(d - from) as usize];
+                    b.0 += m.tx_count as u64;
+                    b.1 += 1;
+                }
+                if h == 0 {
+                    break;
+                }
                 h -= 1;
             }
-            Ok(json!(buckets.iter().enumerate().map(|(i, (txs, blocks))| {
-                let day = from + i as u64;
-                json!({ "day": civil(day), "txs": txs, "blocks": blocks })
-            }).collect::<Vec<_>>()))
+            Ok(json!(buckets
+                .iter()
+                .enumerate()
+                .map(|(i, (txs, blocks))| {
+                    let day = from + i as u64;
+                    json!({ "day": civil(day), "txs": txs, "blocks": blocks })
+                })
+                .collect::<Vec<_>>()))
         }
         "abm_getNft" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
-            let (n, all) = (num_param(p.get(1), 0, u32::MAX as u64) as u32, c.state.nfts());
+            let (n, all) = (
+                num_param(p.get(1), 0, u32::MAX as u64) as u32,
+                c.state.nfts(),
+            );
             Ok(match (all.edition(&id), n) {
                 (Some(e), 0) => edition_json(&id, e, all),
                 (Some(e), n) => e.copy(n).map_or(Value::Null, |k| copy_json(&id, e, n, k)),
                 (None, _) => all.get(&id).map_or(Value::Null, |i| nft_json(&id, i)),
             })
         }
-        // Копии тиража, которые продают их владельцы, сначала дешёвые
         "abm_nftOffers" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
-            let Some(e) = c.state.nfts().edition(&id) else { return Ok(json!({ "total": 0, "items": [] })) };
+            let Some(e) = c.state.nfts().edition(&id) else {
+                return Ok(json!({ "total": 0, "items": [] }));
+            };
             let mut on: Vec<_> = e.copies().filter(|(_, k)| k.price > 0).collect();
             on.sort_by_key(|(n, k)| (k.price, *n));
             Ok(page(p, on, |(n, k)| copy_json(&id, e, *n, k)))
         }
         "abm_nftsByOwner" | "abm_nftsByCreator" => {
             let a = addr_param(p.first().ok_or_else(|| invalid("ожидается адрес"))?)?;
-            enum Row<'a> { Single(&'a Hash, &'a Item), Whole(&'a Hash, &'a Edition), One(&'a Hash, &'a Edition, u32, &'a Copy) }
-            let (own, all) = (method == "abm_nftsByOwner", c.state.nfts());
-            let mut rows: Vec<Row> = all.iter().filter(|(_, i)| if own { i.owner == a } else { i.creator == a }).map(|(id, i)| Row::Single(id, i)).collect();
-            for (id, e) in all.editions() {
-                if own { rows.extend(e.copies().filter(|(_, k)| k.owner == a).map(|(n, k)| Row::One(id, e, n, k))); }
-                else if e.creator == a { rows.push(Row::Whole(id, e)); }
+            enum Row<'a> {
+                Single(&'a Hash, &'a Item),
+                Whole(&'a Hash, &'a Edition),
+                One(&'a Hash, &'a Edition, u32, &'a Copy),
             }
-            Ok(page(p, rows, |r| match r { Row::Single(id, i) => nft_json(id, i), Row::Whole(id, e) => edition_json(id, e, all), Row::One(id, e, n, k) => copy_json(id, e, *n, k) }))
+            let (own, all) = (method == "abm_nftsByOwner", c.state.nfts());
+            let mut rows: Vec<Row> = all
+                .iter()
+                .filter(|(_, i)| if own { i.owner == a } else { i.creator == a })
+                .map(|(id, i)| Row::Single(id, i))
+                .collect();
+            for (id, e) in all.editions() {
+                if own {
+                    rows.extend(
+                        e.copies()
+                            .filter(|(_, k)| k.owner == a)
+                            .map(|(n, k)| Row::One(id, e, n, k)),
+                    );
+                } else if e.creator == a {
+                    rows.push(Row::Whole(id, e));
+                }
+            }
+            Ok(page(p, rows, |r| match r {
+                Row::Single(id, i) => nft_json(id, i),
+                Row::Whole(id, e) => edition_json(id, e, all),
+                Row::One(id, e, n, k) => copy_json(id, e, *n, k),
+            }))
         }
         "abm_nftHistory" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("ожидается id NFT"))?)?;
-            Ok(json!(c.nft_txs(&id, num_param(p.get(2), 0, u32::MAX as u64) as u32, num_param(p.get(1), 20, 100) as usize).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
+            Ok(json!(c
+                .nft_txs(
+                    &id,
+                    num_param(p.get(2), 0, u32::MAX as u64) as u32,
+                    num_param(p.get(1), 20, 100) as usize
+                )
+                .iter()
+                .map(|(t, l)| tx_json(t, Some(*l), &c))
+                .collect::<Vec<_>>()))
         }
-        "abm_validateAddress" => Ok(json!(p.first().and_then(|v| v.as_str()).map(|s| Address::parse(s).is_ok()).unwrap_or(false))),
+        "abm_validateAddress" => Ok(json!(p
+            .first()
+            .and_then(|v| v.as_str())
+            .map(|s| Address::parse(s).is_ok())
+            .unwrap_or(false))),
         "abm_sendTx" => {
-            let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("ожидается подписанная транзакция в hex"))?;
+            let raw = p
+                .first()
+                .and_then(|v| v.as_str())
+                .and_then(from_hex)
+                .ok_or_else(|| invalid("ожидается подписанная транзакция в hex"))?;
             let t = SignedTx::decode(&raw).map_err(|e| invalid(e.to_string()))?;
             let id = c.submit(t).map_err(|e| RpcErr(-32000, e.to_string()))?;
             Ok(json!(to_hex(&id)))
@@ -269,7 +361,6 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
     }
 }
 
-/// Дни от 1970-01-01 → "ГГГГ-ММ-ДД" (алгоритм Хиннанта, без сторонних библиотек).
 fn civil(days: u64) -> String {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
@@ -286,21 +377,36 @@ fn civil(days: u64) -> String {
 fn handle_one(chain: &Shared, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|m| m.as_str());
-    let params = match req.get("params") { Some(Value::Array(a)) => a.clone(), None | Some(Value::Null) => vec![], Some(v) => vec![v.clone()] };
-    let res = match method { Some(m) => call(chain, m, &params), None => Err(RpcErr(-32600, "нет method".into())) };
-    let id = id?; // уведомление (без id) — без ответа
+    let params = match req.get("params") {
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => vec![],
+        Some(v) => vec![v.clone()],
+    };
+    let res = match method {
+        Some(m) => call(chain, m, &params),
+        None => Err(RpcErr(-32600, "нет method".into())),
+    };
+    let id = id?;
     Some(match res {
         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
-        Err(RpcErr(code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        Err(RpcErr(code, message)) => {
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+        }
     })
 }
 
 pub fn handle_body(chain: &Shared, body: &[u8]) -> Value {
     match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Array(batch)) if !batch.is_empty() && batch.len() <= 50 => Value::Array(batch.iter().filter_map(|r| handle_one(chain, r)).collect()),
+        Ok(Value::Array(batch)) if !batch.is_empty() && batch.len() <= 50 => {
+            Value::Array(batch.iter().filter_map(|r| handle_one(chain, r)).collect())
+        }
         Ok(v @ Value::Object(_)) => handle_one(chain, &v).unwrap_or(Value::Null),
-        Ok(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "неверный запрос" } }),
-        Err(_) => json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "это не JSON" } }),
+        Ok(_) => {
+            json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "неверный запрос" } })
+        }
+        Err(_) => {
+            json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "это не JSON" } })
+        }
     }
 }
 
@@ -309,12 +415,16 @@ fn respond(s: &mut TcpStream, code: u16, reason: &str, body: &[u8]) {
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
 }
 
-/// Reads from the socket until one common deadline instead of a timeout per read.
-struct Deadline { s: TcpStream, until: Instant }
+struct Deadline {
+    s: TcpStream,
+    until: Instant,
+}
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         self.s.set_read_timeout(Some(left))?;
         self.s.read(buf)
     }
@@ -322,39 +432,78 @@ impl Read for Deadline {
 
 fn serve_conn(chain: &Shared, mut s: TcpStream) {
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    let mut r = BufReader::new(match s.try_clone() { Ok(c) => Deadline { s: c, until: Instant::now() + REQUEST_TIME }, Err(_) => return });
+    let mut r = BufReader::new(match s.try_clone() {
+        Ok(c) => Deadline {
+            s: c,
+            until: Instant::now() + REQUEST_TIME,
+        },
+        Err(_) => return,
+    });
     let mut line = String::new();
-    if r.by_ref().take(2049).read_line(&mut line).is_err() || line.len() > 2048 { return; }
+    if r.by_ref().take(2049).read_line(&mut line).is_err() || line.len() > 2048 {
+        return;
+    }
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
     let (mut len, mut seen) = (0usize, line.len());
     loop {
         let mut h = String::new();
-        match r.by_ref().take(MAX_HEADER as u64 + 1).read_line(&mut h) { Ok(n) if n > 0 => {} _ => return }
+        match r.by_ref().take(MAX_HEADER as u64 + 1).read_line(&mut h) {
+            Ok(n) if n > 0 => {}
+            _ => return,
+        }
         seen += h.len();
-        if seen > MAX_HEADER { return respond(&mut s, 431, "Request Header Fields Too Large", b"{}"); }
+        if seen > MAX_HEADER {
+            return respond(&mut s, 431, "Request Header Fields Too Large", b"{}");
+        }
         let t = h.trim_end();
-        if t.is_empty() { break; }
-        if let Some((k, v)) = t.split_once(':') { if k.eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(usize::MAX); } }
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(usize::MAX);
+            }
+        }
     }
     match (method, path) {
         ("OPTIONS", _) => respond(&mut s, 204, "No Content", b""),
         ("GET", "/health") => {
             let st = status(&chain.lock().unwrap());
-            respond(&mut s, 200, "OK", json!({ "ok": true, "height": st["height"], "headTimestamp": st["headTimestamp"] }).to_string().as_bytes())
+            respond(
+                &mut s,
+                200,
+                "OK",
+                json!({ "ok": true, "height": st["height"], "headTimestamp": st["headTimestamp"] })
+                    .to_string()
+                    .as_bytes(),
+            )
         }
         ("POST", "/") | ("POST", "/rpc") => {
-            if len > MAX_BODY { return respond(&mut s, 413, "Payload Too Large", br#"{"error":"body too large"}"#); }
+            if len > MAX_BODY {
+                return respond(
+                    &mut s,
+                    413,
+                    "Payload Too Large",
+                    br#"{"error":"body too large"}"#,
+                );
+            }
             let mut body = vec![0u8; len];
-            if r.read_exact(&mut body).is_err() { return; }
+            if r.read_exact(&mut body).is_err() {
+                return;
+            }
             let out = handle_body(chain, &body);
             respond(&mut s, 200, "OK", out.to_string().as_bytes())
         }
-        _ => respond(&mut s, 404, "Not Found", br#"{"error":"POST / with JSON-RPC 2.0"}"#),
+        _ => respond(
+            &mut s,
+            404,
+            "Not Found",
+            br#"{"error":"POST / with JSON-RPC 2.0"}"#,
+        ),
     }
 }
 
-/// Запустить RPC: фиксированный пул потоков, соединения — через очередь (не плодим потоки под нагрузкой).
 pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let _ = STARTED.set(now_ms());
@@ -363,12 +512,15 @@ pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
     for _ in 0..WORKERS {
         let (rx, chain) = (rx.clone(), chain.clone());
         thread::spawn(move || loop {
-            let s = match rx.lock().unwrap().recv() { Ok(s) => s, Err(_) => return };
+            let s = match rx.lock().unwrap().recv() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
             serve_conn(&chain, s);
         });
     }
     for s in listener.incoming().flatten() {
-        if tx.try_send(s).is_err() { /* очередь полна — соединение сбрасываем */ }
+        if tx.try_send(s).is_err() {}
     }
     Ok(())
 }

@@ -1,19 +1,14 @@
-//! Транзакции и блоки сети Abium — свой формат.
-
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
 use crate::nft::NftOp;
 
-/// 1 ABM = 10^18 минимальных единиц.
 pub const DECIMALS: u32 = 18;
 pub const UNIT: u128 = 10u128.pow(DECIMALS);
 pub const MEMO_MAX: usize = 256;
 pub const TX_VERSION: u8 = 1;
-/// Транзакции с действием над NFT: те же поля, без комментария, действие в конце.
 pub const TX_VERSION_NFT: u8 = 2;
 pub const BLOCK_VERSION: u8 = 1;
 
-/// Перевод ABM. Подписывается отправителем; адрес отправителя выводится из его открытого ключа.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
     pub chain_id: u32,
@@ -30,12 +25,27 @@ pub struct Transaction {
 impl Transaction {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(if self.nft.is_some() { TX_VERSION_NFT } else { TX_VERSION }).u32(self.chain_id).u64(self.nonce).fixed(&self.from.0).fixed(&self.to.0)
-            .u128(self.amount).u128(self.fee).bytes(&self.memo).u64(self.timestamp_ms);
-        if let Some(op) = &self.nft { op.write(&mut w); }
+        w.u8(if self.nft.is_some() {
+            TX_VERSION_NFT
+        } else {
+            TX_VERSION
+        })
+        .u32(self.chain_id)
+        .u64(self.nonce)
+        .fixed(&self.from.0)
+        .fixed(&self.to.0)
+        .u128(self.amount)
+        .u128(self.fee)
+        .bytes(&self.memo)
+        .u64(self.timestamp_ms);
+        if let Some(op) = &self.nft {
+            op.write(&mut w);
+        }
         w.finish()
     }
-    pub fn sender(&self) -> Address { self.from.address() }
+    pub fn sender(&self) -> Address {
+        self.from.address()
+    }
     pub fn sign(self, key: &Keypair) -> SignedTx {
         let sig = key.sign(&hash("tx-sign", &self.signing_bytes()));
         SignedTx { tx: self, sig }
@@ -43,7 +53,10 @@ impl Transaction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedTx { pub tx: Transaction, pub sig: [u8; 64] }
+pub struct SignedTx {
+    pub tx: Transaction,
+    pub sig: [u8; 64],
+}
 
 impl SignedTx {
     pub fn encode(&self) -> Vec<u8> {
@@ -59,21 +72,36 @@ impl SignedTx {
     }
     pub fn read(r: &mut Reader) -> Result<Self, DecodeError> {
         let version = r.u8()?;
-        if version != TX_VERSION && version != TX_VERSION_NFT { return Err(DecodeError("неизвестная версия транзакции")); }
+        if version != TX_VERSION && version != TX_VERSION_NFT {
+            return Err(DecodeError("неизвестная версия транзакции"));
+        }
         let nft = version == TX_VERSION_NFT;
         let tx = Transaction {
-            chain_id: r.u32()?, nonce: r.u64()?, from: PublicKey(r.fixed()?), to: Address(r.fixed()?),
-            amount: r.u128()?, fee: r.u128()?, memo: r.bytes(if nft { 0 } else { MEMO_MAX })?.to_vec(), timestamp_ms: r.u64()?,
+            chain_id: r.u32()?,
+            nonce: r.u64()?,
+            from: PublicKey(r.fixed()?),
+            to: Address(r.fixed()?),
+            amount: r.u128()?,
+            fee: r.u128()?,
+            memo: r.bytes(if nft { 0 } else { MEMO_MAX })?.to_vec(),
+            timestamp_ms: r.u64()?,
             nft: if nft { Some(NftOp::read(r)?) } else { None },
         };
-        Ok(SignedTx { tx, sig: r.fixed()? })
+        Ok(SignedTx {
+            tx,
+            sig: r.fixed()?,
+        })
     }
-    /// Идентификатор транзакции — хеш всей подписанной записи.
-    pub fn id(&self) -> Hash { hash("tx", &self.encode()) }
-    pub fn verify_signature(&self) -> bool { self.tx.from.verify(&hash("tx-sign", &self.tx.signing_bytes()), &self.sig) }
+    pub fn id(&self) -> Hash {
+        hash("tx", &self.encode())
+    }
+    pub fn verify_signature(&self) -> bool {
+        self.tx
+            .from
+            .verify(&hash("tx-sign", &self.tx.signing_bytes()), &self.sig)
+    }
 }
 
-/// Заголовок блока. Подписывается валидатором (Proof of Authority).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
     pub chain_id: u32,
@@ -89,27 +117,56 @@ pub struct Header {
 impl Header {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(BLOCK_VERSION).u32(self.chain_id).u64(self.height).fixed(&self.prev).u64(self.timestamp_ms)
-            .fixed(&self.tx_root).fixed(&self.state_root).u32(self.tx_count).fixed(&self.proposer.0);
+        w.u8(BLOCK_VERSION)
+            .u32(self.chain_id)
+            .u64(self.height)
+            .fixed(&self.prev)
+            .u64(self.timestamp_ms)
+            .fixed(&self.tx_root)
+            .fixed(&self.state_root)
+            .u32(self.tx_count)
+            .fixed(&self.proposer.0);
         w.finish()
     }
     fn read(r: &mut Reader) -> Result<Self, DecodeError> {
-        if r.u8()? != BLOCK_VERSION { return Err(DecodeError("неизвестная версия блока")); }
-        Ok(Header { chain_id: r.u32()?, height: r.u64()?, prev: r.fixed()?, timestamp_ms: r.u64()?, tx_root: r.fixed()?,
-            state_root: r.fixed()?, tx_count: r.u32()?, proposer: PublicKey(r.fixed()?) })
+        if r.u8()? != BLOCK_VERSION {
+            return Err(DecodeError("неизвестная версия блока"));
+        }
+        Ok(Header {
+            chain_id: r.u32()?,
+            height: r.u64()?,
+            prev: r.fixed()?,
+            timestamp_ms: r.u64()?,
+            tx_root: r.fixed()?,
+            state_root: r.fixed()?,
+            tx_count: r.u32()?,
+            proposer: PublicKey(r.fixed()?),
+        })
     }
-    pub fn hash(&self) -> Hash { hash("block", &self.encode()) }
+    pub fn hash(&self) -> Hash {
+        hash("block", &self.encode())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Block { pub header: Header, pub sig: [u8; 64], pub txs: Vec<SignedTx> }
+pub struct Block {
+    pub header: Header,
+    pub sig: [u8; 64],
+    pub txs: Vec<SignedTx>,
+}
 
 impl Block {
-    pub fn hash(&self) -> Hash { self.header.hash() }
+    pub fn hash(&self) -> Hash {
+        self.header.hash()
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.fixed(&self.header.encode()).fixed(&self.sig).varint(self.txs.len() as u64);
-        for t in &self.txs { w.bytes(&t.encode()); }
+        w.fixed(&self.header.encode())
+            .fixed(&self.sig)
+            .varint(self.txs.len() as u64);
+        for t in &self.txs {
+            w.bytes(&t.encode());
+        }
         w.finish()
     }
     pub fn decode(data: &[u8]) -> Result<Self, DecodeError> {
@@ -117,45 +174,77 @@ impl Block {
         let header = Header::read(&mut r)?;
         let sig = r.fixed()?;
         let n = r.varint()? as usize;
-        if n != header.tx_count as usize { return Err(DecodeError("число транзакций не совпадает с заголовком")); }
+        if n != header.tx_count as usize {
+            return Err(DecodeError("число транзакций не совпадает с заголовком"));
+        }
         let mut txs = Vec::with_capacity(n.min(100_000));
-        for _ in 0..n { txs.push(SignedTx::decode(r.bytes(1 << 16)?)?); }
+        for _ in 0..n {
+            txs.push(SignedTx::decode(r.bytes(1 << 16)?)?);
+        }
         r.end()?;
         Ok(Block { header, sig, txs })
     }
-    pub fn verify_signature(&self) -> bool { self.header.proposer.verify(&hash("block-sign", &self.header.encode()), &self.sig) }
-    pub fn sign_header(header: &Header, key: &Keypair) -> [u8; 64] { key.sign(&hash("block-sign", &header.encode())) }
+    pub fn verify_signature(&self) -> bool {
+        self.header
+            .proposer
+            .verify(&hash("block-sign", &self.header.encode()), &self.sig)
+    }
+    pub fn sign_header(header: &Header, key: &Keypair) -> [u8; 64] {
+        key.sign(&hash("block-sign", &header.encode()))
+    }
 }
 
-/// Корень дерева Меркла (BLAKE3, листья и узлы в разных доменах; нечётный узел поднимается без изменений).
 pub fn merkle_root(leaves: &[Hash]) -> Hash {
-    if leaves.is_empty() { return hash("merkle-empty", &[]); }
+    if leaves.is_empty() {
+        return hash("merkle-empty", &[]);
+    }
     let mut level: Vec<Hash> = leaves.iter().map(|l| hash("merkle-leaf", l)).collect();
     while level.len() > 1 {
-        level = level.chunks(2).map(|p| if p.len() == 2 {
-            let mut b = [0u8; 64]; b[..32].copy_from_slice(&p[0]); b[32..].copy_from_slice(&p[1]); hash("merkle-node", &b)
-        } else { p[0] }).collect();
+        level = level
+            .chunks(2)
+            .map(|p| {
+                if p.len() == 2 {
+                    let mut b = [0u8; 64];
+                    b[..32].copy_from_slice(&p[0]);
+                    b[32..].copy_from_slice(&p[1]);
+                    hash("merkle-node", &b)
+                } else {
+                    p[0]
+                }
+            })
+            .collect();
     }
     level[0]
 }
 
-/// Сумма в ABM текстом: 1.5 → «1.5», без потери точности.
 pub fn fmt_abm(units: u128) -> String {
     let whole = units / UNIT;
     let frac = units % UNIT;
-    if frac == 0 { return whole.to_string(); }
+    if frac == 0 {
+        return whole.to_string();
+    }
     let f = format!("{:018}", frac);
     format!("{whole}.{}", f.trim_end_matches('0'))
 }
 
-/// «1.5» → минимальные единицы. Не больше 18 знаков после точки.
 pub fn parse_abm(s: &str) -> Option<u128> {
     let s = s.trim();
     let (w, f) = s.split_once('.').unwrap_or((s, ""));
-    if w.is_empty() && f.is_empty() { return None; }
-    if f.len() > DECIMALS as usize || !w.bytes().all(|c| c.is_ascii_digit()) || !f.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    if w.is_empty() && f.is_empty() {
+        return None;
+    }
+    if f.len() > DECIMALS as usize
+        || !w.bytes().all(|c| c.is_ascii_digit())
+        || !f.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
     let whole: u128 = if w.is_empty() { 0 } else { w.parse().ok()? };
-    let frac: u128 = if f.is_empty() { 0 } else { format!("{f:0<18}").parse().ok()? };
+    let frac: u128 = if f.is_empty() {
+        0
+    } else {
+        format!("{f:0<18}").parse().ok()?
+    };
     whole.checked_mul(UNIT)?.checked_add(frac)
 }
 
@@ -163,7 +252,18 @@ pub fn parse_abm(s: &str) -> Option<u128> {
 mod tests {
     use super::*;
     fn tx(k: &Keypair) -> SignedTx {
-        Transaction { chain_id: 7177, nonce: 0, from: k.public(), to: Keypair::generate().address(), amount: 5 * UNIT, fee: 1000, memo: b"hi".to_vec(), timestamp_ms: 1, nft: None }.sign(k)
+        Transaction {
+            chain_id: 7177,
+            nonce: 0,
+            from: k.public(),
+            to: Keypair::generate().address(),
+            amount: 5 * UNIT,
+            fee: 1000,
+            memo: b"hi".to_vec(),
+            timestamp_ms: 1,
+            nft: None,
+        }
+        .sign(k)
     }
     #[test]
     fn tx_roundtrip_and_signature() {
@@ -173,15 +273,24 @@ mod tests {
         let d = SignedTx::decode(&t.encode()).unwrap();
         assert_eq!(d, t);
         assert_eq!(d.id(), t.id());
-        let mut forged = t.clone(); forged.tx.amount += 1;
+        let mut forged = t.clone();
+        forged.tx.amount += 1;
         assert!(!forged.verify_signature());
     }
     #[test]
     fn block_roundtrip() {
         let k = Keypair::generate();
         let txs = vec![tx(&k), tx(&k)];
-        let header = Header { chain_id: 7177, height: 1, prev: [0; 32], timestamp_ms: 5, tx_root: merkle_root(&txs.iter().map(|t| t.id()).collect::<Vec<_>>()),
-            state_root: [1; 32], tx_count: 2, proposer: k.public() };
+        let header = Header {
+            chain_id: 7177,
+            height: 1,
+            prev: [0; 32],
+            timestamp_ms: 5,
+            tx_root: merkle_root(&txs.iter().map(|t| t.id()).collect::<Vec<_>>()),
+            state_root: [1; 32],
+            tx_count: 2,
+            proposer: k.public(),
+        };
         let sig = Block::sign_header(&header, &k);
         let b = Block { header, sig, txs };
         assert!(b.verify_signature());
@@ -198,7 +307,8 @@ mod tests {
     }
     #[test]
     fn merkle_differs_by_order() {
-        let a = [1u8; 32]; let b = [2u8; 32];
+        let a = [1u8; 32];
+        let b = [2u8; 32];
         assert_ne!(merkle_root(&[a, b]), merkle_root(&[b, a]));
         assert_ne!(merkle_root(&[a]), a);
     }
