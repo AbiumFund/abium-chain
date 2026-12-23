@@ -27,6 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release --locked -- --skip fuzz
+      - run: cargo test --release --locked
+        working-directory: web-miner
       - run: cargo test --release --locked -- --ignored
       - run: cargo build --release --locked
       - run: python3 scripts/cluster-test.py

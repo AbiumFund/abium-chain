@@ -7,7 +7,13 @@ Anyone can mine ABM with an ordinary computer. You need the address that is to b
 | Status | on, with test ABM **without value** | not yet: it needs version 0.7.0 and coins in the pool |
 | Endpoint | `https://abiumhub.ru/testnet/rpc` | `https://abiumhub.ru/rpc` |
 
-## Start
+## In a browser
+
+Open [abiumhub.ru/mine](https://abiumhub.ru/mine) and press Start. It works on the testnet, needs no program and stops with the same button. The calculation runs in [a small module](../web-miner) built from this repository. Nothing starts by itself.
+
+Without an address of your own the page makes a temporary one that exists only in that browser. Enter the address of your wallet, and what you have mined moves there.
+
+## With the program
 
 Take the program for your system from the [latest release](https://github.com/AbiumFund/abium-chain/releases/latest) or [build it yourself](../README.md#try-it). You find your address in the [wallet](https://abiumhub.ru/wallet); it is the same on both networks.
 
@@ -50,4 +56,4 @@ What it means for miners: a validator cannot steal your proof, because it is mad
 
 ## Write your own miner
 
-The rules are in [protocol.md](protocol.md#mining), the reference is [src/mining.rs](../src/mining.rs), and `abm_mining` returns everything a miner needs.
+The rules are in [protocol.md](protocol.md#mining), the reference is [src/mining.rs](../src/mining.rs), [web-miner](../web-miner) is a small module for web pages, and `abm_mining` returns everything a miner needs.

@@ -1,0 +1,22 @@
+# The proof of work for web pages, compiled to WebAssembly. Built apart from the node: see README.md here.
+[package]
+name = "abium-web-miner"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
