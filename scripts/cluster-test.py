@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Runs a real network on localhost: four validators and one full node that follows them without a key.
-
-Checks a transfer sent through the full node, the loss of one validator, a halt without a quorum, recovery after
-every validator is killed at once, a fifth validator voted in and another one voted out, and that all nodes hold
-identical blocks. A miner that knows only an address works through all of it. Takes about 80 seconds.
-
-    cargo build --release && python3 scripts/cluster-test.py
-
-ABIUM_BIN sets the binary, KEEP=1 keeps the directory with data and logs."""
 import json, os, shutil, signal, subprocess, tempfile, time, urllib.request
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

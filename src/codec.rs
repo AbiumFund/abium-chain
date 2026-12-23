@@ -1,7 +1,3 @@
-//! Abium's own canonical binary encoding.
-//! One value has exactly one representation: integers have a fixed length (big-endian),
-//! byte strings carry their length as a varint (LEB128 without extra zeros). Hashes and signatures cover these bytes.
-
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +102,6 @@ impl<'a> Reader<'a> {
             }
             v |= u64::from(b & 0x7f) << (7 * i);
             if b & 0x80 == 0 {
-                // canonical form: the last byte cannot be zero, except for the number 0 itself
                 if b == 0 && i > 0 {
                     return Err(DecodeError("varint has extra zeros"));
                 }
@@ -168,7 +163,6 @@ mod tests {
             assert_eq!(r.varint().unwrap(), v);
             r.end().unwrap();
         }
-        // 0x80 0x00 is also zero, but not canonical
         assert!(Reader::new(&[0x80, 0x00]).varint().is_err());
     }
     #[test]

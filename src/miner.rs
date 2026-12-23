@@ -1,8 +1,3 @@
-//! `abium mine`: looks for proofs of work and sends them to a node. See mining.rs for the rules.
-//!
-//! It needs only the address that is to be paid. The proofs are signed with a key that exists while the program runs, so
-//! a computer that mines never sees the key of the wallet.
-
 use crate::client;
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash, Keypair};
@@ -19,7 +14,6 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_secs(3);
 const REPORT: Duration = Duration::from_secs(30);
 
-/// What the threads work on. None while there is nothing to do.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Job {
     seed: Hash,
@@ -29,7 +23,6 @@ struct Job {
 #[derive(Default)]
 struct Shared {
     job: RwLock<Option<Job>>,
-    /// Goes up with every change of the job, so that threads can notice one without waiting for a lock.
     version: AtomicU64,
     attempts: AtomicU64,
 }
@@ -79,7 +72,6 @@ fn parse(m: &Value) -> Result<(Option<Job>, u128), String> {
     Ok((m["active"].as_bool().unwrap_or(false).then_some(job), fee))
 }
 
-/// `3 h 20 min`
 fn duration(seconds: f64) -> String {
     let m = (seconds / 60.0).round() as u64;
     match m {
@@ -94,7 +86,6 @@ pub fn run(url: &str, to: &str, threads: Option<&str>) -> Result<(), String> {
     let to = Address::parse(to).map_err(|e| format!("--to: the address that gets the rewards: {e}"))?;
     let all = thread::available_parallelism().map_or(1, |n| n.get());
     let threads = match threads {
-        // one stays free for everything else on this computer
         None => all.saturating_sub(1).max(1),
         Some(s) => s.parse().ok().filter(|n| (1..=1024).contains(n)).ok_or("--threads must be a number")?,
     };
@@ -112,7 +103,6 @@ pub fn run(url: &str, to: &str, threads: Option<&str>) -> Result<(), String> {
     let (tx, found) = mpsc::channel();
     for i in 0..threads as u64 {
         let (s, tx, from) = (s.clone(), tx.clone(), key.public());
-        // every thread has its own range of numbers
         thread::spawn(move || work(&s, from, to, i << 48, &tx));
     }
 
@@ -122,7 +112,6 @@ pub fn run(url: &str, to: &str, threads: Option<&str>) -> Result<(), String> {
     loop {
         match found.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
             Ok(p) if proof.is_none() && sent.is_none_or(|(seed, _)| seed != p.seed) => {
-                // one is enough for this round
                 s.set(None);
                 proof = Some(p);
             }
@@ -147,7 +136,6 @@ pub fn run(url: &str, to: &str, threads: Option<&str>) -> Result<(), String> {
             idle = job.is_none();
             println!("{}", if idle { "The reward pool is empty. Waiting." } else { "There are rewards again." });
         }
-        // a proof for an earlier round is worth nothing any more
         if let Some(p) = proof.filter(|p| job.is_some_and(|j| j.seed == p.seed)) {
             match send(url, &key, to, chain_id, fee, p) {
                 Ok(id) => {
@@ -160,7 +148,6 @@ pub fn run(url: &str, to: &str, threads: Option<&str>) -> Result<(), String> {
             continue;
         }
         proof = None;
-        // the round of a proof that was sent is over, unless it got lost
         if sent.is_some_and(|(seed, at)| job.is_some_and(|j| j.seed != seed) || at.elapsed() > Duration::from_secs(60)) {
             sent = None;
         }

@@ -1,13 +1,7 @@
-//! The work of `abium mine` for web pages. The same Argon2id with the same parameters as in ../src/mining.rs, so a proof
-//! that is found here is a proof for the node. It knows no keys and has no access to the network: the page passes in
-//! numbers and gets numbers back.
-
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 
 pub const MEMORY_KIB: u32 = 16 * 1024;
-/// Most attempts of one call. The page gets the first four bytes of each output, to draw them.
 pub const BATCH: usize = 64;
-/// Public key of the signer (32), address that is paid (20), counter (8, big endian), seed (32), limit (16, big endian).
 pub const INPUT: usize = 108;
 
 pub struct Miner {
@@ -32,13 +26,11 @@ impl Miner {
         self.argon.hash_password_into_with_memory(&self.input[..60], &self.input[60..92], &mut out, &mut self.memory).expect("valid lengths");
         out
     }
-    /// Tries counters from `start` on. Returns the position of the first good one, or -1.
     pub fn search(&mut self, start: u64, attempts: usize) -> i32 {
         let limit: [u8; 16] = self.input[92..].try_into().expect("16 bytes");
         for i in 0..attempts.min(BATCH) {
             let out = self.output(start.wrapping_add(i as u64));
             self.seen[i] = u32::from_be_bytes([out[0], out[1], out[2], out[3]]);
-            // big endian numbers of the same length compare like their bytes
             if out[..16] <= limit[..] {
                 return i as i32;
             }
@@ -51,7 +43,6 @@ impl Miner {
 mod exports {
     use super::Miner;
 
-    /// One for each instance of the module. The page starts one instance per worker.
     #[no_mangle]
     pub extern "C" fn create() -> *mut Miner {
         Box::into_raw(Box::default())
@@ -78,14 +69,12 @@ mod tests {
         std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
     }
 
-    /// The reward in block 15370 of the testnet, paid to abm19rc6uw45gy70h43n8c5v9u97g2tdkdwwxhyj4a.
     #[test]
     fn finds_a_proof_that_the_testnet_has_accepted() {
         let mut m = Miner::default();
         m.input[..32].copy_from_slice(&hex::<32>("ac5c0656afe6d4f0015ec03da0cd700475df005b5620b54411d2912b811b26ab"));
         m.input[32..52].copy_from_slice(&hex::<20>("45d45d7064778c078c543a89b469067072b8af9c"));
         m.input[60..92].copy_from_slice(&hex::<32>("0331bbe282c900a1b5f91fcfef0863414cf44359c9eea477a338ef3a0269f8fc"));
-        // harder than needed: the difficulty was below 210 at that time
         m.input[92..].copy_from_slice(&(u128::MAX / 210).to_be_bytes());
         assert_eq!(m.search(281474976711219 - 2, 8), 2);
     }

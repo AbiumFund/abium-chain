@@ -1,22 +1,3 @@
-//! abium: node and tools of the Abium network, an independent blockchain with its own formats.
-//!
-//!   abium keygen   --out key.json --pass-file pass.txt
-//!   abium genesis  --validator <key.json or public key> [--validator ...] --alloc abm1…=1000000 [--chain-id 7177] [--name Abium]
-//!                  [--block-ms 1000] [--empty-ms 30000] [--min-fee 0.0001] --out genesis.json
-//!   abium run      --data ./data --genesis genesis.json [--rpc 127.0.0.1:8645]
-//!                  full node:                --follow https://node/rpc[,http://other:8645]
-//!                  the only validator:       --key key.json --pass-file pass.txt
-//!                  one of several validators: --key key.json --pass-file pass.txt --listen 0.0.0.0:7001 --peers host:7001,host:7001
-//!                  a future validator:       the same with --follow https://node/rpc, it starts signing when the others have voted it in
-//!   abium transfer --key key.json --pass-file pass.txt --to abm1… --amount 1.5 [--fee 0.0001] [--memo text] [--rpc http://127.0.0.1:8645]
-//!   abium vote     --key key.json --pass-file pass.txt --add KEY | --remove KEY [--withdraw] [--rpc http://127.0.0.1:8645]
-//!   abium lock     --key key.json --pass-file pass.txt --amount 1000 --end 2030-12-31 [--start DATE] [--cliff DATE] [--yes] [--rpc http://127.0.0.1:8645]
-//!   abium mine     --to abm1… [--threads 4] [--rpc http://127.0.0.1:8645]     needs no key, only the address that is paid
-//!   abium mining   [--rpc http://127.0.0.1:8645]
-//!   abium validators [--rpc http://127.0.0.1:8645]
-//!   abium status   [--rpc http://127.0.0.1:8645]
-//!   abium bench    [--txs 20000]
-
 pub mod chain;
 pub mod client;
 pub mod codec;
@@ -49,6 +30,25 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use types::{fmt_abm, parse_abm, Transaction};
+
+const USAGE: &str = r#" abium: node and tools of the Abium network, an independent blockchain with its own formats.
+
+ abium keygen   --out key.json --pass-file pass.txt
+ abium genesis  --validator <key.json or public key> [--validator ...] --alloc abm1…=1000000 [--chain-id 7177] [--name Abium]
+                [--block-ms 1000] [--empty-ms 30000] [--min-fee 0.0001] --out genesis.json
+ abium run      --data ./data --genesis genesis.json [--rpc 127.0.0.1:8645]
+                full node:                --follow https://node/rpc[,http://other:8645]
+                the only validator:       --key key.json --pass-file pass.txt
+                one of several validators: --key key.json --pass-file pass.txt --listen 0.0.0.0:7001 --peers host:7001,host:7001
+                a future validator:       the same with --follow https://node/rpc, it starts signing when the others have voted it in
+ abium transfer --key key.json --pass-file pass.txt --to abm1… --amount 1.5 [--fee 0.0001] [--memo text] [--rpc http://127.0.0.1:8645]
+ abium vote     --key key.json --pass-file pass.txt --add KEY | --remove KEY [--withdraw] [--rpc http://127.0.0.1:8645]
+ abium lock     --key key.json --pass-file pass.txt --amount 1000 --end 2030-12-31 [--start DATE] [--cliff DATE] [--yes] [--rpc http://127.0.0.1:8645]
+ abium mine     --to abm1… [--threads 4] [--rpc http://127.0.0.1:8645]     needs no key, only the address that is paid
+ abium mining   [--rpc http://127.0.0.1:8645]
+ abium validators [--rpc http://127.0.0.1:8645]
+ abium status   [--rpc http://127.0.0.1:8645]
+ abium bench    [--txs 20000]"#;
 
 struct Args {
     flags: HashMap<String, Vec<String>>,
@@ -103,7 +103,7 @@ fn cmd_genesis(a: &Args) -> Result<(), String> {
         .all("validator")
         .iter()
         .map(|p| match codec::from_hex(p) {
-            Some(k) if k.len() == 32 => Ok(p.to_string()), // a public key: other validators never hand over their key file
+            Some(k) if k.len() == 32 => Ok(p.to_string()),
             _ => keystore::load(Path::new(p)).map(|f| f.public_key),
         })
         .collect::<Result<_, _>>()?;
@@ -199,7 +199,6 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         });
         return net::run(shared, key, guard, listen, peers);
     }
-    // a network with one validator needs no voting
     let c = shared.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -286,7 +285,6 @@ fn cmd_vote(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Locks coins of the own address. It cannot be undone, so without --yes it only shows what would happen.
 fn cmd_lock(a: &Args) -> Result<(), String> {
     let url = a.get("rpc").unwrap_or("http://127.0.0.1:8645");
     let key = load_key(a)?;
@@ -340,7 +338,6 @@ fn cmd_show(a: &Args, method: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Benchmark: N signed transfers from different senders, queued and put into blocks written to disk.
 fn cmd_bench(a: &Args) -> Result<(), String> {
     let n: usize = a.get("txs").and_then(|s| s.parse().ok()).unwrap_or(20_000);
     let senders = 200usize;
@@ -391,7 +388,6 @@ fn cmd_bench(a: &Args) -> Result<(), String> {
     let mut done = 0;
     let mut ts = 1000;
     while done < n {
-        // the mempool holds up to 64 transactions per sender, so add them in portions
         for tx in txs.iter().skip(done).take(senders * 60) {
             c.submit(tx.clone()).map_err(|e| e.to_string())?;
         }
@@ -432,15 +428,7 @@ fn main() {
         "address" => load_key(&a).map(|k| println!("{}", k.address())),
         "validate" => a.need("address").and_then(|s| Address::parse(s).map_err(String::from)).map(|x| println!("ok: {x}")),
         _ => {
-            println!(
-                "{}",
-                include_str!("main.rs")
-                    .lines()
-                    .map_while(|l| l.strip_prefix("//!"))
-                    .map(|l| l.strip_prefix("  ").unwrap_or(l))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
+            println!("{USAGE}");
             Ok(())
         }
     };

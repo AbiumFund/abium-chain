@@ -1,29 +1,21 @@
-//! Abium cryptography: Ed25519 signatures, BLAKE3 with domain separation, abm1… addresses.
-//! The algorithms come from established libraries (ed25519-dalek, blake3); nothing here implements a cipher.
-
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng;
 use std::fmt;
 
 pub type Hash = [u8; 32];
 
-/// BLAKE3 with a domain: hashes of different things (transaction, block, tree leaf) never coincide.
 pub fn hash(domain: &str, data: &[u8]) -> Hash {
     let mut h = blake3::Hasher::new_derive_key(&format!("abium/v1/{domain}"));
     h.update(data);
     *h.finalize().as_bytes()
 }
 
-// ---------- Address ----------
-
-/// An address is 20 bytes of the public key hash. As text: `abm1`, base32 with its own alphabet, 6 checksum characters.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Address(pub [u8; 20]);
 
 const PREFIX: &str = "abm1";
 const CHECK_LEN: usize = 6;
 
-/// 32 characters without look-alikes: no 1, b, i, o
 const B32: &[u8; 32] = b"023456789acdefghjklmnpqrstuvwxyz";
 
 fn b32_encode(data: &[u8]) -> String {
@@ -54,7 +46,6 @@ fn b32_decode(s: &str, len: usize) -> Option<Vec<u8>> {
             out.push(((acc >> bits) & 0xff) as u8);
         }
     }
-    // trailing bits must be zero (canonical form)
     if bits > 0 && (acc & ((1 << bits) - 1)) != 0 {
         return None;
     }
@@ -76,7 +67,6 @@ impl Address {
         if body.len() != 32 + CHECK_LEN {
             return Err("wrong address length");
         }
-        // cutting text in the middle of a character would stop the node
         if !body.is_ascii() {
             return Err("invalid characters in the address");
         }
@@ -101,12 +91,9 @@ impl fmt::Debug for Address {
     }
 }
 
-// ---------- Keys ----------
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PublicKey(pub [u8; 32]);
 impl PublicKey {
-    /// A point on the curve that is not one of the weak keys.
     pub fn is_valid(&self) -> bool {
         VerifyingKey::from_bytes(&self.0).is_ok_and(|k| !k.is_weak())
     }
@@ -115,7 +102,6 @@ impl PublicKey {
     }
     pub fn verify(&self, msg: &[u8], sig: &[u8; 64]) -> bool {
         let Ok(vk) = VerifyingKey::from_bytes(&self.0) else { return false };
-        // verify_strict rejects weak keys and non-canonical signatures, so a signature cannot be altered into another valid one
         vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok()
     }
 }
@@ -147,7 +133,6 @@ impl Keypair {
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
         self.sk.sign(msg).to_bytes()
     }
-    /// Second handle to the same key. `SigningKey` wipes its memory when dropped.
     pub fn duplicate(&self) -> Self {
         Self { sk: self.sk.clone() }
     }
@@ -164,7 +149,6 @@ mod tests {
         assert!(s.starts_with("abm1"));
         assert_eq!(s.len(), 4 + 32 + 6);
         assert_eq!(Address::parse(&s).unwrap(), a);
-        // one typo and the address is refused
         let mut bad: Vec<char> = s.chars().collect();
         bad[10] = if bad[10] == '2' { '3' } else { '2' };
         assert!(Address::parse(&bad.into_iter().collect::<String>()).is_err());
@@ -184,10 +168,6 @@ mod tests {
     }
 }
 
-// ---------- Post-quantum signatures: ML-DSA-65 (FIPS 204) ----------
-// EXPERIMENTAL AND NOT ACTIVE: transactions are signed with Ed25519 only. The plan is a hybrid that needs both signatures.
-// The ML-DSA key is derived from the wallet secret through BLAKE3 with its own domain, so one recovery phrase
-// restores both keys.
 pub mod pq {
     use ml_dsa::{MlDsa65, SigningKey as MlSk, VerifyingKey as MlVk};
     pub const PQ_CTX: &[u8] = b"abium/v1/tx-sign-pq";

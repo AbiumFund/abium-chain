@@ -1,4 +1,3 @@
-# Full node without a key. Paths: /opt/abium/abium (binary), /opt/abium/testnet.json (genesis), /var/lib/abium (data).
 [Unit]
 Description=Abium full node
 After=network-online.target

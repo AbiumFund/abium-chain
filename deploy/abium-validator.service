@@ -1,4 +1,3 @@
-# Validator. The key password is passed as a systemd credential and is not visible in the process list.
 [Unit]
 Description=Abium validator
 After=network-online.target time-sync.target

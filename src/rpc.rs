@@ -1,6 +1,3 @@
-//! JSON-RPC 2.0 over HTTP/1.1: a small server on the standard library.
-//! abm_* methods: status, blocks, transactions, accounts, sending a signed transaction.
-
 use crate::chain::{Chain, TxLoc};
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::{Address, Hash, PublicKey};
@@ -18,11 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The chain. Requests read it side by side; a new block or transaction needs it alone for a moment and goes first.
 pub type Shared = Arc<RwLock<Chain>>;
 
-/// A panic while the chain was being changed may have left it half changed. Nothing it says can be trusted then, so the
-/// process stops: the next start checks every block on disk again.
 fn broken() -> ! {
     eprintln!("abium: a thread failed while changing the chain; stopping, a restart verifies everything from disk");
     std::process::exit(1)
@@ -37,7 +31,6 @@ pub fn write(c: &Shared) -> RwLockWriteGuard<'_, Chain> {
 const MAX_BODY: usize = 512 * 1024;
 const MAX_HEADER: usize = 16 * 1024;
 const WORKERS: usize = 16;
-/// The whole request must arrive within this time, so slow senders cannot hold a worker.
 const REQUEST_TIME: Duration = Duration::from_secs(15);
 
 static STARTED: OnceLock<u64> = OnceLock::new();
@@ -66,18 +59,15 @@ fn nft_json(id: &Hash, i: &Item) -> Value {
     json!({ "id": to_hex(id), "name": i.name, "content": to_hex(&i.content), "creator": i.creator.to_string(), "owner": i.owner.to_string(),
         "price": i.price.to_string(), "priceAbm": fmt_abm(i.price), "forSale": i.price > 0 })
 }
-/// An edition as a whole. While new copies are left, its price is the price of the next one.
 fn edition_json(id: &Hash, e: &Edition, all: &Items) -> Value {
     json!({ "id": to_hex(id), "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": e.creator.to_string(),
         "price": e.price.to_string(), "priceAbm": fmt_abm(e.price), "forSale": e.price > 0 && e.sold() < e.supply, "supply": e.supply, "sold": e.sold(),
-        // a sealed creator can never change the price, give copies away or issue anything else
         "sealed": all.is_sealed(&e.creator) })
 }
 fn copy_json(id: &Hash, e: &Edition, serial: u32, c: &Copy) -> Value {
     json!({ "id": to_hex(id), "serial": serial, "supply": e.supply, "name": e.name, "content": to_hex(&e.content), "creator": e.creator.to_string(), "owner": c.owner.to_string(),
         "price": c.price.to_string(), "priceAbm": fmt_abm(c.price), "forSale": c.price > 0 })
 }
-/// Coins an address has locked, as of the last block.
 fn locks_json(locks: &[Lock], now: u64) -> Value {
     json!(locks
         .iter()
@@ -85,7 +75,6 @@ fn locks_json(locks: &[Lock], now: u64) -> Value {
         .map(|l| json!({ "amountAbm": fmt_abm(l.amount), "lockedAbm": fmt_abm(l.held(now)), "start": l.start, "cliff": l.cliff, "end": l.end }))
         .collect::<Vec<_>>())
 }
-/// The validators, and every change of the set that is being voted on.
 fn validators_json(c: &Chain) -> Value {
     let g = c.state.governance();
     let who = |k: &PublicKey| json!({ "key": to_hex(&k.0), "address": k.address().to_string() });
@@ -94,12 +83,10 @@ fn validators_json(c: &Chain) -> Value {
         "proposals": g.proposals().map(|(k, add, p)| json!({
             "action": if add { "add" } else { "remove" }, "key": to_hex(&k.0), "address": k.address().to_string(),
             "votes": p.votes.iter().map(|v| PublicKey(*v).address().to_string()).collect::<Vec<_>>(), "opened": p.opened,
-            // null: no majority yet
             "effectiveAt": p.at,
         })).collect::<Vec<_>>(),
     })
 }
-/// One page of a list: at most `limit` after skipping `offset`, and how many there are.
 fn page<T>(p: &[Value], all: Vec<T>, show: impl Fn(&T) -> Value) -> Value {
     let (limit, offset) = (num_param(p.get(1), 50, 200) as usize, num_param(p.get(2), 0, 10_000_000) as usize);
     json!({ "total": all.len(), "items": all.iter().skip(offset).take(limit).map(show).collect::<Vec<_>>() })
@@ -116,7 +103,6 @@ fn op_json(t: &SignedTx, c: &Chain) -> Value {
         NftOp::Buy { .. } | NftOp::BuyCopy { .. } => t.tx.amount,
         NftOp::Give { .. } | NftOp::GiveCopy { .. } | NftOp::Seal => 0,
     };
-    // a new copy gets its number in the block, until then there is none
     let serial = c.copy_of(&t.id()).or(op.serial().filter(|n| *n > 0));
     let supply = match op {
         NftOp::Edition { supply, .. } => Some(*supply),
@@ -125,7 +111,6 @@ fn op_json(t: &SignedTx, c: &Chain) -> Value {
     json!({ "action": op.kind(), "id": if *op == NftOp::Seal { Value::Null } else { json!(to_hex(&id)) }, "name": name, "priceAbm": fmt_abm(price), "serial": serial, "supply": supply })
 }
 
-/// What a miner needs to know, and what the pool looks like.
 fn mining_json(c: &Chain) -> Value {
     let (m, pool, now) = (c.state.mining(), c.state.get(&POOL).balance, c.state.now());
     let (reward, difficulty) = (Mining::reward(pool), m.difficulty(now));
@@ -133,7 +118,6 @@ fn mining_json(c: &Chain) -> Value {
         "active": reward > c.suggested_fee(), "pool": POOL.to_string(), "poolAbm": fmt_abm(pool), "share": mining::SHARE as u64,
         "reward": reward.to_string(), "rewardAbm": fmt_abm(reward), "paidAbm": fmt_abm(m.paid()), "count": m.count(),
         "seed": to_hex(m.seed()), "difficulty": difficulty, "intervalMs": m.interval_ms(), "memoryKiB": mining::MEMORY_KIB,
-        // attempts per second of all miners together, estimated from the difficulty
         "hashrate": if m.count() == 0 { 0.0 } else { difficulty as f64 * 1000.0 / m.interval_ms() as f64 },
         "lastTime": (m.count() > 0).then(|| m.last_ms()), "chainId": c.genesis.chain_id, "fee": c.suggested_fee().to_string(),
     })
@@ -141,7 +125,6 @@ fn mining_json(c: &Chain) -> Value {
 
 pub fn tx_json(t: &SignedTx, loc: Option<TxLoc>, c: &Chain) -> Value {
     let id = t.id();
-    // a reward comes from the pool. The key that signed the proof only did the work
     let from = if t.tx.mine.is_some() { POOL } else { t.tx.sender() };
     let reward = c.reward_of(&id);
     let amount = reward.map_or(t.tx.amount, |r| r - t.tx.fee);
@@ -170,7 +153,6 @@ fn block_json(b: &Block, full: bool, c: &Chain) -> Value {
     })
 }
 
-/// Load over the last minute in percent of the target.
 fn load_pct(c: &Chain) -> f64 {
     let txs = c.txs_between(c.first_since(now_ms().saturating_sub(60_000)), c.height() + 1);
     let target = crate::fee::TARGET_TXS as f64 * 60_000.0 / c.genesis.block_time_ms.max(1) as f64;
@@ -180,7 +162,6 @@ fn load_pct(c: &Chain) -> f64 {
 fn status(c: &Chain) -> Value {
     let head = c.head();
     let h = c.height();
-    // average block time and TPS over the last 100 blocks at most
     let from = h.saturating_sub(100);
     let (avg, tps) = match (c.meta(from), h > from) {
         (Some(m0), true) => {
@@ -198,7 +179,6 @@ fn status(c: &Chain) -> Value {
         "avgBlockTimeSec": avg, "tps": tps, "txs24h": txs24h, "totalTxs": c.total_txs(), "pending": c.mempool.len(),
         "accounts": c.state.accounts(), "nfts": c.state.nfts().len(), "nftCopies": c.state.nfts().editions().map(|(_, e)| e.sold() as u64).sum::<u64>(), "supply": c.supply.to_string(), "supplyAbm": fmt_abm(c.supply),
         "minFee": c.suggested_fee().to_string(), "minFeeAbm": fmt_abm(c.suggested_fee()),
-        // the fee depends on load: now / network floor / how many times above the floor / last minute's load in % of the target
         "nextFeeAbm": fmt_abm(c.next_fee()), "floorFeeAbm": fmt_abm(c.min_fee), "feeRatio": c.next_fee() as f64 / c.min_fee.max(1) as f64,
         "loadPct": load_pct(c), "targetTps": crate::fee::TARGET_TXS as f64 * 1000.0 / c.genesis.block_time_ms.max(1) as f64, "consensus": if c.validators().len() == 1 { "Proof of Authority" } else { "BFT, more than 2/3 of validators" },
         "validators": c.validators().iter().map(|v| v.address().to_string()).collect::<Vec<_>>(),
@@ -208,11 +188,9 @@ fn status(c: &Chain) -> Value {
     })
 }
 
-/// Proofs of work that are being checked. Each takes milliseconds and 16 MiB, so only a few at a time.
 static PROOFS: AtomicUsize = AtomicUsize::new(0);
 const MAX_PROOFS: usize = 3;
 
-/// Checks the work of a proof without holding up the chain. Everything cheap comes first.
 fn check_work(chain: &Shared, t: &SignedTx) -> Result<(), RpcErr> {
     let refuse = |e: String| RpcErr(-32000, e);
     let (mining, now) = {
@@ -229,7 +207,6 @@ fn check_work(chain: &Shared, t: &SignedTx) -> Result<(), RpcErr> {
     r.map_err(|e| refuse(e.to_string()))
 }
 
-/// The only request that changes something. Decoding and the signature come before the lock, so that junk holds up nobody.
 fn send_tx(chain: &Shared, p: &[Value]) -> R {
     let raw = p.first().and_then(|v| v.as_str()).and_then(from_hex).ok_or_else(|| invalid("expected a signed transaction in hex"))?;
     let t = SignedTx::decode(&raw).map_err(|e| invalid(e.to_string()))?;
@@ -250,14 +227,12 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
     let c = read(chain);
     match method {
         "abm_status" => Ok(status(&c)),
-        // min_fee here is the fee that passes right now: wallets read it from this field
         "abm_chainInfo" => {
             let mut g = serde_json::to_value(&c.genesis).unwrap();
             g["min_fee"] = json!(fmt_abm(c.suggested_fee()));
             g["floor_fee"] = json!(c.genesis.min_fee);
             Ok(g)
         }
-        // Fee and number of transfers in the last N blocks, oldest first
         "abm_feeHistory" => {
             let n = num_param(p.first(), 60, 500);
             let h = c.height();
@@ -269,7 +244,6 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
         "abm_height" => Ok(json!(c.height())),
         "abm_validators" => Ok(validators_json(&c)),
         "abm_mining" => Ok(mining_json(&c)),
-        // Every address with locked coins: [limit, offset]
         "abm_locks" => {
             let now = c.state.now();
             let all: Vec<_> = c.state.locks().all().into_iter().filter(|(_, l)| l.iter().any(|l| l.end > now)).collect();
@@ -324,12 +298,10 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
             let offset = num_param(p.get(2), 0, 1_000_000) as usize;
             Ok(json!(c.address_txs(&a, limit, offset).iter().map(|(t, l)| tx_json(t, Some(*l), &c)).collect::<Vec<_>>()))
         }
-        // Transactions per day (UTC) for the last N days: [{ day: "2026-12-20", txs, blocks }]
         "abm_txChart" => {
             let days = num_param(p.first(), 7, 90).max(1);
             let today = now_ms() / 86_400_000;
             let from = today.saturating_sub(days - 1);
-            // block 0 is not counted
             let start = |day: u64| c.first_since(day * 86_400_000).max(1);
             Ok(json!((from..=today)
                 .map(|day| {
@@ -338,7 +310,6 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
                 })
                 .collect::<Vec<_>>()))
         }
-        // Encoded blocks with validator certificates, for full nodes: at most 100 blocks and about 1 MB per call
         "abm_getRawBlocks" => {
             let from = p.first().and_then(|v| v.as_u64()).ok_or_else(|| invalid("expected the height of the first block"))?;
             let n = num_param(p.get(1), 100, 100) as usize;
@@ -353,7 +324,6 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
                 (None, _) => all.get(&id).map_or(Value::Null, |i| nft_json(&id, i)),
             })
         }
-        // Copies of an edition that their owners are selling, cheapest first
         "abm_nftOffers" => {
             let id = hash_param(p.first().ok_or_else(|| invalid("expected an NFT id"))?)?;
             let Some(e) = c.state.nfts().edition(&id) else { return Ok(json!({ "total": 0, "items": [] })) };
@@ -397,7 +367,6 @@ fn call(chain: &Shared, method: &str, p: &[Value]) -> R {
     }
 }
 
-/// Days since 1970-01-01 to "YYYY-MM-DD" (Hinnant's algorithm).
 fn civil(days: u64) -> String {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
@@ -423,7 +392,7 @@ fn handle_one(chain: &Shared, req: &Value) -> Option<Value> {
         Some(m) => call(chain, m, &params),
         None => Err(RpcErr(-32600, "no method".into())),
     };
-    let id = id?; // a notification has no id and gets no reply
+    let id = id?;
     Some(match res {
         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
         Err(RpcErr(code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
@@ -446,7 +415,6 @@ fn respond(s: &mut TcpStream, code: u16, reason: &str, body: &[u8]) {
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
 }
 
-/// Reads from the socket until one common deadline instead of a timeout per read.
 pub(crate) struct Deadline {
     s: TcpStream,
     until: Instant,
@@ -524,7 +492,6 @@ fn serve_conn(chain: &Shared, mut s: TcpStream) {
     }
 }
 
-/// Runs the RPC server: a fixed thread pool behind a bounded queue, so load does not create threads.
 pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let _ = STARTED.set(now_ms());
@@ -541,7 +508,7 @@ pub fn serve(chain: Shared, addr: &str) -> std::io::Result<()> {
         });
     }
     for s in listener.incoming().flatten() {
-        if tx.try_send(s).is_err() { /* the queue is full: drop the connection */ }
+        if tx.try_send(s).is_err() {}
     }
     Ok(())
 }

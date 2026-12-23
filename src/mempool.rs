@@ -1,5 +1,3 @@
-//! Queue of unconfirmed transactions, ordered by sender and nonce. Blocks take the highest fees first.
-
 use crate::crypto::{Address, Hash};
 use crate::state::State;
 use crate::types::SignedTx;
@@ -11,7 +9,6 @@ pub const MAX_PER_SENDER: usize = 64;
 pub struct Mempool {
     by_id: HashMap<Hash, SignedTx>,
     by_sender: HashMap<Address, BTreeMap<u64, Hash>>,
-    /// Accepted since the last `take_fresh`: the network layer relays these once.
     fresh: Vec<Hash>,
     cap: usize,
 }
@@ -32,7 +29,6 @@ pub enum PoolError {
     Unfunded,
 }
 
-/// Everything the transfer takes from the sender.
 fn cost(t: &SignedTx) -> u128 {
     t.tx.takes().unwrap_or(u128::MAX)
 }
@@ -51,18 +47,14 @@ impl Mempool {
         let base = state.get(a).nonce;
         self.by_sender.get(a).and_then(|m| m.keys().next_back().map(|n| n + 1)).unwrap_or(base).max(base)
     }
-    /// Transactions accepted since the previous call that are still waiting.
     pub fn take_fresh(&mut self) -> Vec<SignedTx> {
         std::mem::take(&mut self.fresh).iter().filter_map(|id| self.by_id.get(id).cloned()).collect()
     }
 
-    /// Up to `limit` waiting transactions, those of one sender in nonce order.
     pub fn waiting(&self, limit: usize) -> Vec<SignedTx> {
         self.by_sender.values().flat_map(|q| q.values()).take(limit).map(|id| self.by_id[id].clone()).collect()
     }
 
-    /// Adds a transaction. The same nonce can be replaced only by a higher fee, and the sender must be able to pay
-    /// for everything already queued: otherwise unpayable transactions could occupy the queue for free.
     pub fn add(&mut self, tx: SignedTx, state: &State) -> Result<Hash, PoolError> {
         let id = tx.id();
         if self.by_id.contains_key(&id) {
@@ -112,7 +104,6 @@ impl Mempool {
         Ok(id)
     }
 
-    /// The queue is full: drop the cheapest last transaction of another sender if the new one pays more.
     fn make_room(&mut self, from: &Address, fee: u128) -> Result<(), PoolError> {
         let victim = self
             .by_sender
@@ -131,7 +122,6 @@ impl Mempool {
         Ok(())
     }
 
-    /// Up to `limit` transactions for a block: in nonce order for each sender, highest fee first between senders.
     pub fn select(&self, state: &State, limit: usize) -> Vec<SignedTx> {
         let mut heads: BinaryHeap<(u128, Address, u64)> = BinaryHeap::new();
         for (addr, q) in &self.by_sender {
@@ -154,8 +144,6 @@ impl Mempool {
         out
     }
 
-    /// After a block: drop included transactions, everything the sender can no longer pay for, and actions that have
-    /// become impossible, for example when someone else has bought the NFT first.
     pub fn prune(&mut self, state: &State) {
         let by_id = &mut self.by_id;
         self.by_sender.retain(|addr, q| {
@@ -214,12 +202,10 @@ mod tests {
         p.add(mk(&a, 1, 1, 50), &s).unwrap();
         p.add(mk(&b, 0, 1, 20), &s).unwrap();
         assert_eq!(p.add(mk(&b, 0, 1, 20), &s), Err(PoolError::Duplicate));
-        // b pays more than the head of a, and a(1) can only follow a(0)
         let order: Vec<(Address, u64)> = p.select(&s, 10).iter().map(|t| (t.tx.sender(), t.tx.nonce)).collect();
         assert_eq!(order, vec![(b.address(), 0), (a.address(), 0), (a.address(), 1)]);
-        p.add(mk(&b, 0, 1, 99), &s).unwrap(); // replaced by a higher fee
+        p.add(mk(&b, 0, 1, 99), &s).unwrap();
         assert_eq!((p.len(), p.take_fresh().len(), p.take_fresh().len()), (3, 3, 0));
-        // relayed once, but still there for whoever has to relay them again
         assert_eq!((p.waiting(10).len(), p.waiting(2).len()), (3, 2));
     }
 
@@ -232,9 +218,7 @@ mod tests {
         p.add(mk(&a, 0, 50, 10), &s).unwrap();
         assert_eq!(p.add(mk(&a, 1, 50, 10), &s), Err(PoolError::Unfunded));
         p.add(mk(&a, 1, 20, 10), &s).unwrap();
-        // the replacement must also fit together with the rest of the queue
         assert_eq!(p.add(mk(&a, 0, 70, 11), &s), Err(PoolError::Unfunded));
-        // the balance shrank: only the affordable beginning of the queue stays
         let mut poor = State::default();
         poor.credit(a.address(), 65).unwrap();
         p.prune(&poor);
@@ -255,7 +239,7 @@ mod tests {
         p.add(mk(&ks[0], 1, 1, 5), &s).unwrap();
         p.add(mk(&ks[1], 0, 1, 20), &s).unwrap();
         assert_eq!(p.add(mk(&ks[2], 0, 1, 5), &s), Err(PoolError::Full));
-        p.add(mk(&ks[2], 0, 1, 6), &s).unwrap(); // pushes out nonce 1 of the first sender, not its nonce 0
+        p.add(mk(&ks[2], 0, 1, 6), &s).unwrap();
         assert_eq!((p.len(), p.pending_nonce(&ks[0].address(), &s)), (3, 1));
     }
 }

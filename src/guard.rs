@@ -1,13 +1,3 @@
-//! Double-sign protection.
-//!
-//! A validator that signs two different votes for the same height and round can break finality. The engine alone
-//! only remembers its votes in memory, so a crash or a restart would make it forget them. This module keeps the last
-//! signed position and the current lock on disk: the record is written and synced *before* a signature is released,
-//! and anything at or below the recorded position is never signed again.
-//!
-//! The locked block itself is saved too, with the votes that justify the lock. If every validator restarted and only the
-//! hash survived, nobody could propose that block again and the network would stop.
-
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::Hash;
 use serde::{Deserialize, Serialize};
@@ -24,24 +14,20 @@ struct Record {
     height: u64,
     round: u32,
     stage: u8,
-    /// Round and hash of the block this validator is locked on at `height`.
     locked: Option<(u32, String)>,
 }
 
 pub struct SignGuard {
     path: Option<PathBuf>,
     last: Record,
-    /// Height, round and encoded content of the current lock.
     lock: Option<(u64, u32, Vec<u8>)>,
 }
 
 impl SignGuard {
-    /// Keeps the record in memory only. For tests and simulations.
     pub fn memory() -> Self {
         SignGuard { path: None, last: Record::default(), lock: None }
     }
 
-    /// Opens the record next to the chain data. A damaged file is an error: starting from scratch would be unsafe.
     pub fn open(path: &Path) -> Result<Self, String> {
         let last = match fs::read(path) {
             Ok(b) => {
@@ -54,7 +40,6 @@ impl SignGuard {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Record::default(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        // a missing or unfinished lock file only slows the validator down, the record above is what keeps it safe
         let lock = fs::read(lock_path(path))
             .ok()
             .filter(|b| b.len() > 12)
@@ -62,7 +47,6 @@ impl SignGuard {
         Ok(SignGuard { path: Some(path.to_path_buf()), last, lock })
     }
 
-    /// Where to continue at `height`: the round to start from and the lock to restore.
     pub fn resume(&self, height: u64) -> (u32, Option<(u32, Hash)>) {
         if self.last.height != height {
             return (0, None);
@@ -71,7 +55,6 @@ impl SignGuard {
         (round, self.last.locked.as_ref().and_then(|(r, h)| Some((*r, parse(h)?))))
     }
 
-    /// Saves the block and the votes behind a new lock. Must succeed before the precommit is signed.
     pub fn save_lock(&mut self, height: u64, round: u32, content: Vec<u8>) -> bool {
         if let Some(p) = &self.path {
             let mut b = Vec::with_capacity(12 + content.len());
@@ -87,12 +70,10 @@ impl SignGuard {
         true
     }
 
-    /// Content saved with the lock of `height` and `round`.
     pub fn saved_lock(&self, height: u64, round: u32) -> Option<&[u8]> {
         self.lock.as_ref().filter(|l| (l.0, l.1) == (height, round)).map(|l| l.2.as_slice())
     }
 
-    /// Records the intention to sign. `false` means the signature must not be made.
     pub fn allow(&mut self, height: u64, round: u32, stage: u8, locked: Option<(u32, Hash)>) -> bool {
         if (height, round, stage) <= (self.last.height, self.last.round, self.last.stage) {
             return false;

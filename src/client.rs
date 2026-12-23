@@ -1,16 +1,9 @@
-//! Minimal JSON-RPC client over HTTP and HTTPS. Used by the command line and by full nodes that follow the network.
-//!
-//! Nothing received here is trusted, with or without encryption: blocks carry the signatures of the validators and are
-//! fully verified, and transactions are signed by their senders. HTTPS hides what a node asks for and lets the command
-//! line rely on the answers of a server it knows. Certificates are always checked, there is no switch to turn that off.
-
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-/// Upper limit for one response.
 const MAX_RESPONSE: u64 = 32 << 20;
 
 pub fn call(url: &str, method: &str, params: Value) -> Result<Value, String> {
@@ -45,7 +38,6 @@ pub fn call(url: &str, method: &str, params: Value) -> Result<Value, String> {
     }
 }
 
-/// Tries every address of the name: often the first one is IPv6 and does not answer.
 fn connect(target: &str) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
     for addr in target.to_socket_addrs()? {
@@ -63,10 +55,6 @@ fn exchange(mut s: impl Read + Write, request: &str) -> std::io::Result<(String,
     read_response(s)
 }
 
-/// TLS with the root certificates of Mozilla that are built into the binary.
-///
-/// `ring` is marked as deprecated because it has no post-quantum key exchange. That protects secrets recorded today from
-/// being read later, and there are none here: blocks and transactions are public. The other provider needs a C toolchain.
 #[allow(deprecated)]
 fn encrypt(s: TcpStream, host: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -86,7 +74,6 @@ fn encrypt(s: TcpStream, host: &str) -> Result<rustls::StreamOwned<rustls::Clien
     Ok(rustls::StreamOwned::new(c, s))
 }
 
-/// Status code and body. Does not wait for the connection to close: some proxies do that seconds later.
 fn read_response(s: impl Read) -> std::io::Result<(String, Vec<u8>)> {
     let mut r = BufReader::new(s.take(MAX_RESPONSE));
     let (mut status, mut length, mut chunked, mut line) = (String::new(), None, false, String::new());
@@ -149,7 +136,6 @@ mod tests {
         }
     }
 
-    /// A server that does not speak TLS must be an error, never a silent step back to plain HTTP.
     #[test]
     fn https_never_falls_back_to_http() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -161,7 +147,6 @@ mod tests {
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\": 1}").ok();
             first[0]
         });
-        // the name may stand for ::1 first, where nobody listens
         assert!(call(&format!("https://localhost:{port}/"), "abm_status", json!([])).is_err());
         assert_eq!(t.join().unwrap(), 22, "the first byte is a TLS handshake, not a request in the clear");
     }

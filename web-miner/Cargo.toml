@@ -1,4 +1,3 @@
-# The proof of work for web pages, compiled to WebAssembly. Built apart from the node: see README.md here.
 [package]
 name = "abium-web-miner"
 version = "0.1.0"

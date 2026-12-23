@@ -1,5 +1,3 @@
-//! Key file: the Ed25519 secret encrypted with a password (Argon2id, ChaCha20-Poly1305). It is never on disk in the clear.
-
 use crate::codec::{from_hex, to_hex};
 use crate::crypto::Keypair;
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -35,7 +33,7 @@ pub fn encrypt(key: &Keypair, pass: &[u8]) -> Result<KeyFile, String> {
     if pass.len() < 12 {
         return Err("the key password needs at least 12 characters".into());
     }
-    let (m, t, p) = (64 * 1024, 3, 1); // 64 MB of memory make guessing expensive
+    let (m, t, p) = (64 * 1024, 3, 1);
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
     let mut nonce = [0u8; 12];
@@ -102,7 +100,6 @@ pub fn load(path: &Path) -> Result<KeyFile, String> {
     serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Password: from a file (--pass-file), from the systemd credential abium-chain-keypass, or from ABIUM_CHAIN_PASS_FILE.
 pub fn read_pass(pass_file: Option<&str>) -> Result<Vec<u8>, String> {
     let path = pass_file
         .map(String::from)

@@ -1,5 +1,3 @@
-//! Network state: balances and nonces of accounts, locked coins, NFTs, mining, the validator set, and the rules for executing transactions.
-
 use crate::codec::Writer;
 use crate::crypto::{hash, Address, Hash};
 use crate::gov::{Change, Governance};
@@ -52,7 +50,6 @@ pub struct State {
     gov: Governance,
     locks: Locks,
     mining: Mining,
-    /// Time of the last block. Locks are measured by it, so every node gets the same answer.
     now: u64,
 }
 
@@ -65,7 +62,6 @@ impl State {
         acc.balance = acc.balance.checked_add(v).ok_or(TxError::Overflow)?;
         Ok(())
     }
-    /// What the address can spend now: the balance without the coins it has locked.
     pub fn available(&self, a: &Address) -> u128 {
         self.get(a).balance.saturating_sub(self.locks.held(a, self.now))
     }
@@ -90,13 +86,11 @@ impl State {
     pub fn set_governance(&mut self, g: Governance) {
         self.gov = g;
     }
-    /// Closes a block after its transactions: changes of the validator set that are due take effect.
     pub fn end_block(&mut self, timestamp_ms: u64) -> Option<Change> {
         self.now = timestamp_ms;
         self.mining.end_block(timestamp_ms);
         self.gov.end_block(timestamp_ms)
     }
-    /// Is the NFT action, the vote, the lock or the reward of this transaction still possible?
     pub fn check_action(&self, t: &Transaction) -> Result<(), TxError> {
         self.nfts
             .check(t)
@@ -111,11 +105,9 @@ impl State {
         self.accounts.values().map(|a| a.balance).sum()
     }
 
-    /// Checks without changing the state: signature, network, nonce, fee, balance.
     pub fn check(&self, t: &SignedTx, chain_id: u32, min_fee: u128) -> Result<(), TxError> {
         self.check_with(t, chain_id, min_fee, true)
     }
-    /// `verify_sig = false`: signature and proof of work were already checked when the transaction entered the queue.
     pub fn check_with(&self, t: &SignedTx, chain_id: u32, min_fee: u128, verify_sig: bool) -> Result<(), TxError> {
         if t.tx.chain_id != chain_id {
             return Err(TxError::WrongChain);
@@ -146,7 +138,6 @@ impl State {
         Ok(())
     }
 
-    /// Executes a transfer: takes amount and fee, credits the recipient, gives the fee to the block's validator.
     pub fn apply(&mut self, t: &SignedTx, chain_id: u32, min_fee: u128, proposer: Address) -> Result<(), TxError> {
         self.apply_with(t, chain_id, min_fee, proposer, true)
     }
@@ -157,14 +148,12 @@ impl State {
             let reward = Mining::reward(self.get(&POOL).balance);
             self.accounts.entry(POOL).or_default().balance -= reward;
             self.accounts.entry(from).or_default().nonce += 1;
-            // these coins were in the pool a moment ago, no balance can overflow
             self.credit(t.tx.to, reward - t.tx.fee)?;
             self.credit(proposer, t.tx.fee)?;
             self.mining.apply(p, reward);
             return Ok(());
         }
         let need = t.tx.amount + t.tx.fee;
-        // check credits for overflow first and change afterwards, so the state is never half updated
         self.get(&t.tx.to).balance.checked_add(t.tx.amount).ok_or(TxError::Overflow)?;
         let acc = self.accounts.entry(from).or_default();
         acc.balance -= need;
@@ -177,7 +166,6 @@ impl State {
         Ok(())
     }
 
-    /// State root: a Merkle tree over accounts sorted by address. Empty accounts are not included.
     pub fn root(&self) -> Hash {
         let mut items: Vec<(&Address, &Account)> = self.accounts.iter().filter(|(_, a)| a.balance > 0 || a.nonce > 0).collect();
         items.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -195,7 +183,6 @@ impl State {
             w.fixed(a).fixed(b);
             hash(domain, &w.finish())
         };
-        // without NFTs, and before the first vote, the first lock and the first proof of work, the root is the same as before they existed
         let assets = if self.nfts.is_empty() { accounts } else { pair("state", &accounts, &self.nfts.root()) };
         let voted = self.gov.root().map_or(assets, |g| pair("state-gov", &assets, &g));
         let locked = self.locks.root().map_or(voted, |l| pair("state-lock", &voted, &l));
@@ -237,8 +224,7 @@ mod tests {
         assert_eq!(s.get(&b.address()).balance, 3 * UNIT);
         assert_eq!(s.get(&v.address()).balance, 10);
         assert_ne!(s.root(), root0);
-        assert_eq!(s.total_supply(), 10 * UNIT); // coins neither appear nor vanish
-                                                 // repeating the same transaction gives a wrong nonce
+        assert_eq!(s.total_supply(), 10 * UNIT);
         assert!(matches!(s.apply(&mk(0, UNIT, 10), 1, 10, v.address()), Err(TxError::BadNonce { .. })));
         assert!(matches!(s.apply(&mk(1, 100 * UNIT, 10), 1, 10, v.address()), Err(TxError::Insufficient { .. })));
         assert!(matches!(s.apply(&mk(1, UNIT, 1), 1, 10, v.address()), Err(TxError::FeeTooLow { .. })));

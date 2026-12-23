@@ -1,14 +1,3 @@
-//! Network between validators: length-prefixed frames over TCP carrying consensus messages, transactions and blocks.
-//!
-//! One thread owns the consensus engine and the chain and handles events from a common queue. Connections and timers
-//! live in their own threads and only post events.
-//!
-//! Only validators listed in the genesis can connect. Both sides prove that they hold a validator key by signing fresh
-//! random values, so a stranger cannot send anything beyond the handshake. The traffic itself is not encrypted: it
-//! contains only public data, and every vote, proposal, block and transaction carries its own signature.
-//!
-//! All queues are bounded. Messages may be lost, so a validator repeats its current votes until the height is decided.
-
 use crate::chain::{Chain, ChainError};
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::consensus::{msg_height, Action, Engine, Msg, Step, MAX_MSG};
@@ -25,39 +14,29 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Base timeout of a step and its growth per round: if a proposer is silent, rounds get longer.
 const TIMEOUT_BASE_MS: u64 = 1000;
 const TIMEOUT_STEP_MS: u64 = 500;
 const TIMEOUT_MAX_MS: u64 = 30_000;
-/// Blocks and bytes in one catch-up answer. The first block is always sent, whatever its size.
 const SYNC_BATCH: usize = 100;
 const SYNC_BYTES: usize = 2 << 20;
 const SYNC_EVERY_MS: u64 = 500;
-/// A peer gets at most one catch-up answer per this interval.
 const SERVE_EVERY_MS: u64 = 50;
-/// While a height is not decided, current votes are sent again after this interval.
 const RESEND_MS: u64 = 3000;
 const MAX_FRAME: usize = MAX_MSG + (1 << 20);
 const TICK: Duration = Duration::from_millis(100);
-/// Few slots on purpose: each may hold a whole block.
 const EVENT_QUEUE: usize = 16;
 const PEER_QUEUE: usize = 64;
 
 const MAGIC: &[u8; 8] = b"ABIUM/1\n";
 const GREETING: usize = 8 + 32 + 32 + 32;
 const HANDSHAKE_TIME: Duration = Duration::from_secs(5);
-/// Connections that have not proved a validator key yet: in total and from one address.
 const PENDING_MAX: usize = 64;
 const PENDING_PER_IP: usize = 8;
 
-/// Everything validators send to each other.
 pub enum Wire {
     Consensus(Msg),
     Tx(SignedTx),
-    /// Request for blocks starting at `from`, sent by a node that is behind.
-    GetBlocks {
-        from: u64,
-    },
+    GetBlocks { from: u64 },
     Blocks(Vec<Block>),
 }
 
@@ -109,23 +88,14 @@ impl Wire {
 }
 
 enum Event {
-    /// A validator is reachable: a good moment to ask it for missing blocks.
     Connected(PublicKey),
     Wire(PublicKey, Wire),
-    Timeout {
-        height: u64,
-        step: Step,
-        round: u32,
-    },
+    Timeout { height: u64, step: Step, round: u32 },
 }
 
-// ---------- Handshake ----------
-
-/// Who we are and whom we talk to.
 struct Identity {
     key: Keypair,
     genesis: Hash,
-    /// The validators and those who are about to join. Follows the chain.
     expected: RwLock<Vec<PublicKey>>,
 }
 
@@ -133,7 +103,6 @@ fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-/// Both keys and both random values are signed, so a proof cannot be replayed or passed on to another validator.
 fn proof(role: u8, genesis: &Hash, dialer: (&PublicKey, &[u8; 32]), listener: (&PublicKey, &[u8; 32])) -> Hash {
     let mut w = Writer::new();
     w.u8(role).fixed(genesis).fixed(&dialer.0 .0).fixed(dialer.1).fixed(&listener.0 .0).fixed(listener.1);
@@ -177,7 +146,6 @@ impl Identity {
         }
     }
 
-    /// Listener side: greeting, then the proof of the dialer, then our proof.
     fn accept(&self, s: &mut TcpStream) -> io::Result<PublicKey> {
         s.set_write_timeout(Some(HANDSHAKE_TIME))?;
         let mut r = Deadline::new(s.try_clone()?, HANDSHAKE_TIME);
@@ -191,7 +159,6 @@ impl Identity {
         Ok(peer)
     }
 
-    /// Dialer side.
     fn dial(&self, addr: &str) -> io::Result<(TcpStream, PublicKey)> {
         let to = addr.to_socket_addrs()?.next().ok_or_else(|| invalid("the address does not resolve"))?;
         let mut s = TcpStream::connect_timeout(&to, HANDSHAKE_TIME)?;
@@ -208,8 +175,6 @@ impl Identity {
     }
 }
 
-// ---------- Connections ----------
-
 fn write_frame(s: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
     s.write_all(&(payload.len() as u32).to_be_bytes())?;
     s.write_all(payload)?;
@@ -223,7 +188,6 @@ fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
     if n > MAX_FRAME {
         return Err(invalid("frame too large"));
     }
-    // memory grows with the data that really arrives, not with the announced length
     let mut buf = Vec::new();
     s.take(n as u64).read_to_end(&mut buf)?;
     if buf.len() == n {
@@ -233,7 +197,6 @@ fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Outgoing link to one configured address. `peer` is known while the link is up.
 struct Link {
     queue: SyncSender<Arc<Vec<u8>>>,
     peer: Arc<Mutex<Option<PublicKey>>>,
@@ -244,7 +207,6 @@ struct Outbox {
 }
 
 impl Outbox {
-    /// A slow peer loses messages instead of slowing everyone down: votes are repeated and blocks are synced later.
     fn broadcast(&self, w: &Wire) {
         let bytes = Arc::new(w.encode());
         for l in &self.links {
@@ -274,7 +236,6 @@ fn link_loop(addr: &str, id: &Identity, rx: &Receiver<Arc<Vec<u8>>>, slot: &Mute
         let (mut s, peer) = match id.dial(addr) {
             Ok(x) => x,
             Err(_) => {
-                // nothing is stored for an absent peer: it will catch up from blocks
                 let until = Instant::now() + wait;
                 loop {
                     match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -288,7 +249,6 @@ fn link_loop(addr: &str, id: &Identity, rx: &Receiver<Arc<Vec<u8>>>, slot: &Mute
             }
         };
         wait = Duration::from_millis(300);
-        // drop what was queued while connecting
         loop {
             match rx.try_recv() {
                 Ok(_) => {}
@@ -341,7 +301,6 @@ fn accept_loop(listener: TcpListener, id: Arc<Identity>, events: SyncSender<Even
                 }
             }
             let Ok(peer) = peer else { return };
-            // one incoming connection per validator: a new one replaces the old one
             if let Ok(copy) = s.try_clone() {
                 if let Some(old) = live.lock().unwrap().insert(peer.0, copy) {
                     let _ = old.shutdown(Shutdown::Both);
@@ -367,9 +326,6 @@ fn schedule(events: &SyncSender<Event>, height: u64, step: Step, round: u32) {
     });
 }
 
-// ---------- Node ----------
-
-/// Time for the next block: there are transactions and the block interval has passed, or the empty block is due.
 fn ready(ch: &Chain, now: u64) -> bool {
     let since = now.saturating_sub(ch.head().timestamp_ms);
     (!ch.mempool.is_empty() && since >= ch.genesis.block_time_ms) || since >= ch.genesis.empty_block_ms
@@ -397,12 +353,10 @@ fn apply(acts: Vec<Action>, ch: &mut Chain, outbox: &Outbox, events: &SyncSender
     }
 }
 
-/// Blocks from `from` for a node that is behind, limited by count and size.
 fn blocks_from(ch: &Chain, from: u64) -> Vec<Block> {
     ch.raw_blocks(from, SYNC_BATCH, SYNC_BYTES).iter().filter_map(|b| Block::decode(b).ok()).collect()
 }
 
-/// Runs a validator: listens on `listen`, connects to `peers` and takes part in consensus while the process lives.
 pub fn run(chain: Shared, key: Keypair, guard: SignGuard, listen: &str, peers: Vec<String>) -> Result<(), String> {
     let listener = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
     let id = {
@@ -436,7 +390,6 @@ pub fn run(chain: Shared, key: Keypair, guard: SignGuard, listen: &str, peers: V
         let mut ch = rpc::write(&chain);
         if ch.height() != seen {
             seen = ch.height();
-            // the set of validators may have changed, and blocks may have come from elsewhere (--follow)
             let expected = ch.state.governance().expected();
             if *id.expected.read().unwrap() != expected {
                 eprintln!("abium: validators: {}, about to join: {}", ch.validators().len(), expected.len() - ch.validators().len());
@@ -498,7 +451,6 @@ pub fn run(chain: Shared, key: Keypair, guard: SignGuard, listen: &str, peers: V
             _ => {}
         }
 
-        // start the next height when it is due, or when others have already started it
         let mut limit = 0;
         while !started && limit < 1000 && (ready(&ch, now) || eng.others_started(&ch)) {
             limit += 1;
@@ -515,7 +467,6 @@ pub fn run(chain: Shared, key: Keypair, guard: SignGuard, listen: &str, peers: V
             }
         }
 
-        // each accepted transaction, from RPC or from a peer, is relayed once
         for t in ch.mempool.take_fresh() {
             outbox.broadcast(&Wire::Tx(t));
         }
@@ -547,7 +498,6 @@ mod tests {
         Arc::new(Identity { key: key.duplicate(), genesis: [3; 32], expected: RwLock::new(all.to_vec()) })
     }
 
-    /// Runs both sides of the handshake over a real socket.
     fn shake(dialer: Arc<Identity>, listener: Arc<Identity>) -> (io::Result<PublicKey>, io::Result<PublicKey>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -562,11 +512,9 @@ mod tests {
         let set = [a.public(), b.public()];
         let (d, l) = shake(identity(&a, &set), identity(&b, &set));
         assert_eq!((d.unwrap(), l.unwrap()), (b.public(), a.public()));
-        // a stranger that lists itself as a validator is still unknown to the other side
         let wide = [a.public(), b.public(), stranger.public()];
         assert!(shake(identity(&stranger, &wide), identity(&b, &set)).1.is_err());
         assert!(shake(identity(&a, &set), identity(&stranger, &wide)).0.is_err());
-        // claiming the key of a validator without holding it does not help
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let id = identity(&b, &set);
@@ -580,7 +528,6 @@ mod tests {
         w.fixed(&stranger.sign(&proof(DIALER, &[3; 32], (&a.public(), &[1; 32]), (&b.public(), &theirs))));
         s.write_all(&w.finish()).unwrap();
         assert!(t.join().unwrap().is_err());
-        // another network
         let other = Arc::new(Identity { key: a.duplicate(), genesis: [4; 32], expected: RwLock::new(set.to_vec()) });
         assert!(shake(other, identity(&b, &set)).0.is_err());
     }

@@ -1,5 +1,3 @@
-//! The Abium chain: genesis, checking and connecting blocks, block production by validators (Proof of Authority), indexes.
-
 use crate::codec::to_hex;
 use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
 use crate::gov::Governance;
@@ -13,30 +11,22 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
-/// Genesis: network parameters and initial balances. Kept in genesis.json next to the data.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Genesis {
     pub chain_id: u32,
     pub name: String,
     pub symbol: String,
     pub timestamp_ms: u64,
-    /// Blocks with transactions are produced at most once per block_time_ms.
     pub block_time_ms: u64,
-    /// Interval of empty heartbeat blocks when there are no transactions.
     pub empty_block_ms: u64,
     pub max_block_txs: u32,
-    /// Lowest fee in ABM, as a string, for example "0.0001".
     pub min_fee: String,
-    /// Public keys of the first validators (hex). They take turns producing blocks and vote on later changes, see gov.rs.
     pub validators: Vec<String>,
     pub alloc: Vec<Alloc>,
-    /// How long a change of the validator set waits after the vote. Seven days if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governance_delay_ms: Option<u64>,
-    /// How often a reward for a proof of work is expected. Five minutes if absent; for test networks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mining_interval_ms: Option<u64>,
-    /// Version of block 0. Mainnet began with 1, before validators could vote. The block itself commits to it.
     #[serde(default = "current_version", skip_serializing)]
     pub block_version: u8,
 }
@@ -83,14 +73,12 @@ impl From<std::io::Error> for ChainError {
     }
 }
 
-/// Where a transaction is: the block and its position there.
 #[derive(Clone, Copy, Debug)]
 pub struct TxLoc {
     pub height: u64,
     pub index: u32,
 }
 
-/// Short block facts kept in memory, so that lists and status need no disk reads.
 #[derive(Clone, Debug)]
 pub struct BlockMeta {
     pub hash: Hash,
@@ -98,18 +86,14 @@ pub struct BlockMeta {
     pub tx_count: u32,
     pub proposer: PublicKey,
     pub fee: u128,
-    /// Transactions in all blocks up to and including this one.
     pub total: u64,
     pub version: u8,
 }
 
 pub struct Chain {
     pub genesis: Genesis,
-    /// The floor from genesis: the fee never goes below it.
     pub min_fee: u128,
-    /// Minimum fee of the next block, depends on load (see fee.rs).
     next_fee: u128,
-    /// All ABM. Nothing creates or destroys any, so the sum from genesis holds for every block; `open` checks that.
     pub supply: u128,
     pub state: State,
     pub mempool: Mempool,
@@ -118,19 +102,14 @@ pub struct Chain {
     by_hash: HashMap<Hash, u64>,
     txs: HashMap<Hash, TxLoc>,
     by_address: HashMap<Address, Vec<TxLoc>>,
-    /// History of NFTs. Number 0 is the whole work, 1 and up are single copies of an edition.
     by_nft: HashMap<(Hash, u32), Vec<TxLoc>>,
-    /// Which copy a transaction is about: a new copy gets its number only in the block.
     copy_of: HashMap<Hash, u32>,
     new_copies: HashMap<Hash, u32>,
-    /// What a proof of work was paid.
     rewards: HashMap<Hash, u128>,
-    /// Heights of blocks with transactions: lists skip the empty ones.
     busy: Vec<u64>,
 }
 
 impl Genesis {
-    /// Refuses parameters that would make the network unsafe or unable to work.
     pub fn check(&self) -> Result<(), String> {
         let keys = self.validator_keys()?;
         if keys.len() > 1000 {
@@ -180,11 +159,9 @@ impl Genesis {
         s.end_block(self.timestamp_ms);
         Ok(s)
     }
-    /// The hash of all parameters and initial balances.
     fn id(&self) -> Hash {
         hash("genesis", serde_json::to_string(self).unwrap().as_bytes())
     }
-    /// Block 0 is unsigned. Its hash covers the whole genesis, so two networks cannot be confused.
     pub fn block(&self, state: &State) -> Block {
         let id = self.id();
         let header = Header {
@@ -203,7 +180,6 @@ impl Genesis {
 }
 
 impl Chain {
-    /// Opens a chain from its data directory: reads every block, checks it again and executes it.
     pub fn open(dir: &Path, genesis: Genesis) -> Result<Self, ChainError> {
         genesis.check().map_err(ChainError::Invalid)?;
         let min_fee = parse_abm(&genesis.min_fee).ok_or_else(|| ChainError::Invalid("min_fee".into()))?;
@@ -257,11 +233,9 @@ impl Chain {
     pub fn meta(&self, h: u64) -> Option<&BlockMeta> {
         self.metas.get(h as usize)
     }
-    /// The validators that make the next block.
     pub fn validators(&self) -> &[PublicKey] {
         self.state.governance().validators()
     }
-    /// Minimum fee of the next block and the fee a wallet should offer.
     pub fn next_fee(&self) -> u128 {
         self.next_fee
     }
@@ -271,16 +245,13 @@ impl Chain {
     pub fn total_txs(&self) -> u64 {
         self.metas.last().map_or(0, |m| m.total)
     }
-    /// First height whose block is not older than `ms`. Block times only grow, so this is a binary search.
     pub fn first_since(&self, ms: u64) -> u64 {
         self.metas.partition_point(|m| m.timestamp_ms < ms) as u64
     }
-    /// Transactions in the blocks `from..to`, without visiting them.
     pub fn txs_between(&self, from: u64, to: u64) -> u64 {
         let before = |h: u64| h.checked_sub(1).and_then(|i| self.meta(i.min(self.height()))).map_or(0, |m| m.total);
         before(to).saturating_sub(before(from))
     }
-    /// The latest transactions of the network, newest first.
     pub fn recent_txs(&self, limit: usize) -> Vec<(SignedTx, TxLoc)> {
         let mut out = Vec::new();
         for h in self.busy.iter().rev() {
@@ -292,7 +263,6 @@ impl Chain {
         }
         out
     }
-    /// Whose turn it is to propose at this height and round. Rounds above 0 are for when the previous proposer is silent.
     pub fn proposer_for_round(&self, height: u64, round: u32) -> PublicKey {
         let v = self.validators();
         v[((height + round as u64) % v.len() as u64) as usize]
@@ -304,7 +274,6 @@ impl Chain {
     pub fn block(&self, h: u64) -> Option<Block> {
         self.store.read(h as usize).ok().flatten().and_then(|b| Block::decode(&b).ok())
     }
-    /// Encoded blocks starting at `from`: at most `count`, and no more than `bytes` in total except for the first one.
     pub fn raw_blocks(&self, from: u64, count: usize, bytes: usize) -> Vec<Vec<u8>> {
         let (mut out, mut size) = (Vec::new(), 0);
         for h in (from..=self.height()).take(count) {
@@ -327,10 +296,8 @@ impl Chain {
         }
         self.mempool.get(id).map(|t| (t.clone(), None))
     }
-    /// Latest transactions of an address, newest first.
     pub fn address_txs(&self, a: &Address, limit: usize, offset: usize) -> Vec<(SignedTx, TxLoc)> {
         let Some(list) = self.by_address.get(a) else { return vec![] };
-        // neighbouring entries are often in the same block: read it from disk once
         let mut last: Option<Block> = None;
         list.iter()
             .rev()
@@ -344,7 +311,6 @@ impl Chain {
             })
             .collect()
     }
-    /// Everything that happened to an NFT, newest first.
     pub fn nft_txs(&self, id: &Hash, serial: u32, limit: usize) -> Vec<(SignedTx, TxLoc)> {
         let Some(list) = self.by_nft.get(&(*id, serial)) else { return vec![] };
         list.iter()
@@ -363,7 +329,6 @@ impl Chain {
         self.by_address.get(a).map_or(0, |l| l.len())
     }
 
-    /// Accepts a transaction into the queue.
     pub fn submit(&mut self, tx: SignedTx) -> Result<Hash, ChainError> {
         if !tx.verify_signature() {
             return Err(ChainError::Tx(TxError::BadSignature));
@@ -374,17 +339,14 @@ impl Chain {
         }
         self.submit_verified(tx)
     }
-    /// Everything about a proof of work except the work itself: cheap, and it keeps junk from costing any.
     pub fn check_proof(&self, tx: &SignedTx) -> Result<(), ChainError> {
         self.state.check_with(tx, self.genesis.chain_id, self.next_fee, false).map_err(ChainError::Tx)
     }
-    /// The same for a transaction whose signature and work have already been checked, so that nobody waits for that.
     pub fn submit_verified(&mut self, tx: SignedTx) -> Result<Hash, ChainError> {
         if tx.tx.memo.len() > crate::types::MEMO_MAX {
             return Err(ChainError::Invalid("the memo is too long".into()));
         }
         let base = self.state.get(&tx.tx.sender()).nonce;
-        // a proof of work costs its sender nothing, so it may not wait behind others in the queue
         if tx.tx.nonce == base || tx.tx.mine.is_some() {
             self.state.check_with(&tx, self.genesis.chain_id, self.next_fee, false).map_err(ChainError::Tx)?;
         } else {
@@ -398,8 +360,6 @@ impl Chain {
         self.mempool.add(tx, &self.state).map_err(ChainError::Pool)
     }
 
-    /// Builds the next block from the mempool without storing it. Consensus calls this on the proposing validator.
-    /// Transactions that fail to execute are left out; `prune` removes them after the commit.
     pub fn build_block(&self, key: &Keypair, now_ms: u64) -> Block {
         let height = self.height() + 1;
         let ts = now_ms.max(self.head().timestamp_ms.saturating_add(1));
@@ -407,7 +367,6 @@ impl Chain {
         let mut state = self.state.clone();
         let mut included = Vec::with_capacity(candidates.len());
         for t in candidates {
-            // the signature was checked when the transaction entered the queue
             if state.apply_with(&t, self.genesis.chain_id, self.next_fee, key.address(), false).is_ok() {
                 included.push(t);
             }
@@ -428,21 +387,17 @@ impl Chain {
         Block { header, sig, txs: included, commit: vec![] }
     }
 
-    /// Produces a block as the only validator, without voting. For networks with one node.
     pub fn produce(&mut self, key: &Keypair, now_ms: u64) -> Result<Option<Block>, ChainError> {
         if self.validators().len() != 1 || self.proposer_for(self.height() + 1) != key.public() {
             return Ok(None);
         }
         let mut b = self.build_block(key, now_ms);
-        // with one validator its own precommit is the commit certificate
         let v = crate::consensus::sign_vote(key, crate::consensus::Kind::Precommit, b.header.height, 0, Some(b.hash()));
         b.commit = vec![CommitSig { voter: v.voter, round: 0, sig: v.sig }];
         self.connect(&b, true)?;
         Ok(Some(b))
     }
 
-    /// Checks a block fully against the current chain. Changes nothing, returns the state after the block.
-    /// Who may propose in a given round is checked by consensus; here only that the proposer is a validator.
     pub fn validate(&self, b: &Block) -> Result<State, ChainError> {
         let h = &b.header;
         let bad = |s: &str| Err(ChainError::Invalid(format!("#{}: {s}", h.height)));
@@ -486,8 +441,6 @@ impl Chain {
         Ok(state)
     }
 
-    /// Is the block backed by the validators? Blocks of version 1 carry no votes: the signature of the proposer decides
-    /// (`validate` checks it), and that is enough only as long as there is a single validator.
     fn is_final(&self, b: &Block) -> bool {
         if b.header.version == BLOCK_VERSION_SOLO {
             return self.validators().len() == 1 && b.commit.is_empty();
@@ -495,8 +448,6 @@ impl Chain {
         crate::consensus::verify_commit(self.validators(), b)
     }
 
-    /// Connects a checked block. `persist` writes it to disk (not needed when reading from disk).
-    /// Consensus checks the commit certificate before calling this; blocks read from disk are checked in `open`.
     pub fn connect(&mut self, b: &Block, persist: bool) -> Result<(), ChainError> {
         if !self.is_final(b) {
             return Err(ChainError::Invalid(format!("#{}: invalid commit certificate", b.header.height)));
@@ -508,7 +459,6 @@ impl Chain {
         self.attach(b, state);
         Ok(())
     }
-    /// Connects downloaded blocks and waits for the disk once, at the end. Used by full nodes to catch up quickly.
     pub fn connect_batch(&mut self, blocks: &[Block]) -> Result<(), ChainError> {
         for b in blocks {
             if !self.is_final(b) {
@@ -537,7 +487,6 @@ impl Chain {
                 self.by_address.entry(to).or_default().push(loc);
             }
             if t.tx.mine.is_some() {
-                // the coins come from the pool, and there is one reward per block
                 self.by_address.entry(POOL).or_default().push(loc);
                 self.rewards.insert(t.id(), self.state.mining().last_reward());
             }
@@ -636,25 +585,21 @@ mod tests {
             assert_eq!(c.state.get(&bob.address()).balance, 30 * UNIT);
             assert_eq!(c.state.get(&v.address()).balance, 3 * fee);
             assert!(c.mempool.is_empty());
-            c.produce(&v, g.timestamp_ms + 2000).unwrap().unwrap(); // an empty block
+            c.produce(&v, g.timestamp_ms + 2000).unwrap().unwrap();
             assert_eq!(c.address_txs(&bob.address(), 10, 0).len(), 3);
-            // a stranger cannot produce a block
             assert!(c.produce(&Keypair::generate(), g.timestamp_ms + 3000).unwrap().is_none());
             root = c.state.root();
         }
-        // after a restart everything is rebuilt by checking every block on disk
         let c = Chain::open(&dir, g.clone()).unwrap();
         assert_eq!(c.height(), 2);
         assert_eq!(c.state.root(), root);
         assert_eq!(c.total_txs(), 3);
-        // this data does not open with another genesis
         let mut other = g.clone();
         other.chain_id = 1;
         assert!(Chain::open(&dir, other).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Two buyers in one block: the item goes to one of them, the other pays nothing and does not block the queue.
     #[test]
     fn one_item_two_buyers() {
         use crate::nft::{item_id, NftOp};
@@ -688,7 +633,6 @@ mod tests {
             let mut c = Chain::open(&dir, g.clone()).unwrap();
             c.submit(tx(&seller, 0, seller.address(), 0, fee, Some(NftOp::Mint { content: [7; 32], name: "Hippo".into(), price: 10 * UNIT })))
                 .unwrap();
-            // not issued yet: a purchase is refused at once
             assert!(c.submit(tx(&x, 0, seller.address(), 10 * UNIT, fee, Some(NftOp::Buy { id }))).is_err());
             c.produce(&v, g.timestamp_ms + 1000).unwrap().unwrap();
             c.submit(tx(&x, 0, seller.address(), 10 * UNIT, fee * 3, Some(NftOp::Buy { id }))).unwrap();
@@ -699,7 +643,6 @@ mod tests {
             assert_eq!(c.state.get(&x.address()).balance, 90 * UNIT - fee * 3);
             assert_eq!(c.state.get(&y.address()).balance, 100 * UNIT);
             assert!(c.mempool.is_empty());
-            // y can go on with ordinary transfers
             c.submit(tx(&y, 0, seller.address(), UNIT, fee, None)).unwrap();
             assert_eq!(c.produce(&v, g.timestamp_ms + 3000).unwrap().unwrap().txs.len(), 1);
             assert_eq!(c.nft_txs(&id, 0, 10).iter().map(|(t, _)| t.tx.nft.as_ref().unwrap().kind()).collect::<Vec<_>>(), ["buy", "mint"]);
@@ -710,7 +653,6 @@ mod tests {
             assert_eq!(c.state.root(), root);
             assert_eq!(c.state.nfts().get(&id).unwrap().owner, x.address());
         }
-        // an edition: both buyers in one block get a copy, each with its own number
         let id = item_id(&seller.address(), &[8; 32]);
         let root = {
             let mut c = Chain::open(&dir, g.clone()).unwrap();
@@ -741,8 +683,6 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Two miners find a proof for the same round: one is paid, the other goes on. Junk never enters the queue, the
-    /// pool gets a history, and a restart gives the same result.
     #[test]
     fn mining_through_queue_blocks_and_restart() {
         use crate::mining::{meets, Proof, Worker, SHARE};
@@ -778,7 +718,6 @@ mod tests {
             assert!(c.submit(tx(&x, 0, cold, 0, fee, p)).is_err(), "the pool is still empty");
             c.submit(tx(&rich, 0, POOL, 600 * UNIT, fee, None)).unwrap();
             c.produce(&v, t0 + 1000).unwrap().unwrap();
-            // not enough work, or behind something else in the queue, where it could not be checked
             assert!(c.submit(tx(&x, 0, cold, 0, fee, search(&c, &x, false))).is_err());
             assert!(c.submit(tx(&x, 1, cold, 0, fee, p)).is_err());
             assert!(c.mempool.is_empty());
@@ -801,8 +740,6 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Locked coins are out of reach in the queue and in blocks, are released by the time of the blocks, and a restart
-    /// gives the same result.
     #[test]
     fn locks_through_queue_blocks_and_restart() {
         use crate::lock::Lock;
@@ -833,7 +770,6 @@ mod tests {
         {
             let mut c = Chain::open(&dir, g.clone()).unwrap();
             c.submit(tx(0, me, 0, Some(l))).unwrap();
-            // the queue already counts the lock that is still waiting, although each of the two could be paid alone
             assert!(matches!(c.submit(tx(1, b.address(), total / 2, None)), Err(ChainError::Pool(PoolError::Unfunded))));
             c.submit(tx(1, b.address(), total / 2 - 2 * fee, None)).unwrap();
             assert_eq!(c.produce(&v, t0 + 1000).unwrap().unwrap().txs.len(), 2);
@@ -848,7 +784,6 @@ mod tests {
             c.produce(&v, t0 + 15_000).unwrap().unwrap();
             assert_eq!(c.state.available(&me), total / 2 - total / 8, "three quarters of the term are over");
             c.submit(tx(2, b.address(), total / 5, None)).unwrap();
-            // a block that spends more than is released is refused, whoever signs it
             let mut greedy = c.build_block(&v, t0 + 16_000);
             greedy.txs = vec![tx(2, b.address(), total / 2 - fee, None)];
             greedy.header.tx_root = merkle_root(&[greedy.txs[0].id()]);
@@ -864,7 +799,6 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Load raises the fee, a cheap transfer waits in the queue and passes once the load drops; a restart gives the same result.
     #[test]
     fn fee_follows_load_and_replays() {
         let (v, alice, bob) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
@@ -899,7 +833,7 @@ mod tests {
             }
             if n == 0 {
                 c.submit(tx(&alice, 0, floor)).unwrap();
-            } // calm network: the floor is enough
+            }
             ts += 1000;
             let before = c.next_fee();
             assert!(c.produce(&v, ts).unwrap().unwrap().txs.len() >= 200);
@@ -907,10 +841,8 @@ mod tests {
         }
         let high = c.next_fee();
         assert!(high > floor * 17 / 10);
-        // the old price is no longer accepted, the suggested one is
         assert!(matches!(c.submit(tx(&alice, 1, floor)), Err(ChainError::Tx(TxError::FeeTooLow { min })) if min == high));
         c.submit(tx(&alice, 1, high)).unwrap();
-        // the price rose before the transfer got into a block: it waits instead of being lost
         for k in &many {
             c.submit(tx(k, 5, UNIT / 100)).unwrap();
         }
@@ -981,23 +913,19 @@ mod tests {
         let mut c = Chain::open(&dir, g.clone()).unwrap();
         let mut c2 = Chain::open(&tmp("forged2"), g.clone()).unwrap();
         let b = c2.produce(&v, g.timestamp_ms + 1000).unwrap().unwrap();
-        // a changed state_root breaks the signature
         let mut x = b.clone();
         x.header.state_root = [9; 32];
         assert!(c.connect(&x, true).is_err());
-        // a block signed by someone who is not a validator
         let evil = Keypair::generate();
         let mut y = b.clone();
         y.header.proposer = evil.public();
         y.sig = Block::sign_header(&y.header, &evil);
         assert!(c.connect(&y, true).is_err());
         c.connect(&b, true).unwrap();
-        assert!(c.connect(&b, true).is_err()); // the same block cannot be connected twice
+        assert!(c.connect(&b, true).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// A full node takes a batch of genuine blocks, refuses a forged one and keeps everything after a restart.
-    /// A chain that began without votes, like mainnet, goes on with votes and cannot go back.
     #[test]
     fn blocks_without_votes_are_only_a_beginning() {
         let (v, alice, stranger) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
@@ -1027,17 +955,14 @@ mod tests {
         let c = Chain::open(&dir, g.clone()).unwrap();
         assert_eq!((c.height(), c.state.root()), (4, root));
         drop(c);
-        // block 0 commits to the version: the same data does not open as a chain that had votes from the start
         g.block_version = BLOCK_VERSION;
         assert!(Chain::open(&dir, g.clone()).is_err());
-        // with several validators one signature is never enough
         g.block_version = BLOCK_VERSION_SOLO;
         g.validators.push(to_hex(&stranger.public().0));
         let mut two = Chain::open(&tmp("solo-two"), g.clone()).unwrap();
         assert!(two.connect(&old(&two, &v, g.timestamp_ms + 1000), true).is_err());
     }
 
-    /// Statistics come from running totals. They must equal what a walk over all blocks gives.
     #[test]
     fn statistics_match_a_walk_over_the_blocks() {
         let (v, alice, bob) = (Keypair::generate(), Keypair::generate(), Keypair::generate());

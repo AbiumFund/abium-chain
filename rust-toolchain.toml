@@ -1,5 +1,3 @@
-# One stable compiler for everybody: the same binary, and no experimental code paths in the signature library
-# (RUSTSEC-2026-0620 affects builds with a nightly compiler only).
 [toolchain]
 channel = "1.92.0"
 components = ["rustfmt", "clippy"]

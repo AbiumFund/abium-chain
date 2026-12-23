@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Requests must not hold up blocks. Runs one validator with four blocks per second, measures the time between blocks
-without requests, then with many clients asking for the most expensive answers at once. Takes about 30 seconds.
-
-    cargo build --release && python3 scripts/rpc-load-test.py
-"""
 import http.client
 import json
 import multiprocessing as mp
@@ -36,12 +31,11 @@ def client(until, address, done):
             rpc(*asks[n % len(asks)])
             n += 1
         except (OSError, http.client.HTTPException):
-            time.sleep(0.01)  # the queue is full: the node drops connections instead of piling them up
+            time.sleep(0.01)
     done.put(n)
 
 
 def gaps():
-    """Milliseconds between the blocks of the last SECONDS seconds, by the time written in them."""
     t = sorted(b["timestamp"] for b in rpc("abm_recentBlocks", 100))
     t = [x for x in t if x >= t[-1] - SECONDS * 1000 + 500]
     return sorted(b - a for a, b in zip(t, t[1:]))

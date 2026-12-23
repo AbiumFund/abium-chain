@@ -1,17 +1,3 @@
-//! Abium consensus: Byzantine fault tolerant voting, similar to Tendermint.
-//!
-//! A block is final once more than two thirds of the validators voted for it (`quorum`).
-//! A network of n validators survives f < n/3 broken or dishonest ones: one of 4, two of 7.
-//! In round r the block is proposed by `Chain::proposer_for_round(height, r)`. If that validator is silent, a timeout
-//! starts the next round with another proposer.
-//!
-//! Safety rests on locking: after a precommit for a block a validator does not vote for another block
-//! until it sees a quorum of prevotes for that other block in a later round. Several votes of one validator
-//! in one round never add up, so a single key cannot reach a quorum.
-//!
-//! This module is a pure state machine: messages and timeouts go in, actions come out
-//! (what to broadcast, which timeout to start, which block is final). Network and clock live outside.
-
 use crate::chain::Chain;
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Hash, Keypair, PublicKey};
@@ -19,15 +5,10 @@ use crate::guard::{SignGuard, PRECOMMIT, PREVOTE, PROPOSAL};
 use crate::types::{Block, CommitSig};
 use std::collections::{HashMap, HashSet};
 
-/// Largest encoded message. A proposal carries a whole block, and a full block stays below 5 MB (see `MAX_BLOCK_TXS`).
 pub const MAX_MSG: usize = 6 << 20;
-/// A proposal whose time is further ahead of our clock than this gets no vote. Otherwise one validator could move the
-/// time of the chain far into the future and stop it.
 pub const MAX_DRIFT_MS: u64 = 10_000;
-/// How far ahead of the current round messages are kept. Bounds the memory one validator can take.
 const VOTE_ROUNDS_AHEAD: u32 = 1000;
 const PROPOSAL_ROUNDS_AHEAD: u32 = 4;
-/// The same limits for heights that have not started here yet.
 const EARLY_HEIGHTS: u64 = 2;
 const EARLY_VOTE_ROUNDS: u32 = 16;
 const EARLY_PROPOSAL_ROUNDS: u32 = 2;
@@ -54,7 +35,6 @@ pub enum Step {
     Precommit,
 }
 
-/// A validator's vote for a block (`Some`) or for nothing (`None`).
 #[derive(Clone, Debug)]
 pub struct Vote {
     pub kind: Kind,
@@ -65,9 +45,6 @@ pub struct Vote {
     pub sig: [u8; 64],
 }
 
-/// A block proposed for a round. `pol_round` is the round that already had a quorum of prevotes for this block:
-/// it is proposed again when that round did not commit it. `proposer` signs the proposal and must match the schedule;
-/// the block itself is signed by whoever built it, which can be another validator.
 #[derive(Clone, Debug)]
 pub struct Proposal {
     pub height: u64,
@@ -86,20 +63,15 @@ pub enum Msg {
 
 #[derive(Debug)]
 pub enum Action {
-    /// Send to all validators. Repeats are harmless.
     Broadcast(Msg),
-    /// Start a timeout, then call `Engine::on_timeout` with the same fields.
     Timeout { height: u64, step: Step, round: u32 },
-    /// The block is final and already contains its commit certificate.
     Decide(Block),
 }
 
-/// Quorum: strictly more than two thirds of the votes.
 pub fn quorum(n: usize) -> usize {
     2 * n / 3 + 1
 }
 
-/// The smallest number of validators that is guaranteed to include an honest one.
 pub fn one_honest(n: usize) -> usize {
     n - quorum(n) + 1
 }
@@ -147,8 +119,6 @@ impl Proposal {
     }
 }
 
-/// Checks a commit certificate: precommits of different validators for this block, all from one round, with valid
-/// signatures and at least a quorum of them. One bad signature or repeated voter makes the certificate invalid.
 pub fn verify_commit(validators: &[PublicKey], block: &Block) -> bool {
     let (h, x) = (block.header.height, block.hash());
     let Some(round) = block.commit.first().map(|c| c.round) else { return false };
@@ -157,7 +127,6 @@ pub fn verify_commit(validators: &[PublicKey], block: &Block) -> bool {
     }
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
     for c in &block.commit {
-        // votes from different rounds must not add up: a validator may lawfully move to another block in between
         if c.round != round {
             return false;
         }
@@ -174,7 +143,6 @@ pub fn verify_commit(validators: &[PublicKey], block: &Block) -> bool {
     seen.len() >= quorum(validators.len())
 }
 
-/// A locked block with the prevotes for it, as kept by the sign guard.
 fn encode_lock<'a>(block: &Block, polka: impl Iterator<Item = &'a Vote>) -> Vec<u8> {
     let votes: Vec<Vec<u8>> = polka.map(|v| Msg::Vote(v.clone()).encode()).collect();
     let mut w = Writer::new();
@@ -207,20 +175,17 @@ pub fn msg_height(m: &Msg) -> u64 {
 
 pub struct Engine {
     key: Keypair,
-    /// Our key belongs to the validators of this height. Otherwise we listen and check, but never sign.
     member: bool,
     pub height: u64,
     pub round: u32,
     pub step: Step,
     proposals: HashMap<u32, Proposal>,
     blocks: HashMap<Hash, Block>,
-    /// Votes by round and kind. A dishonest validator may vote for several blocks: each vote counts for its own block only.
     votes: HashMap<(u32, Kind), HashMap<([u8; 32], Option<Hash>), Vote>>,
     locked: Option<(u32, Hash)>,
     valid: Option<(u32, Hash)>,
     sent: HashSet<(u32, Kind)>,
     timers: HashSet<(u32, Step)>,
-    /// Messages for heights that have not started here: at most one per height, round, kind and validator.
     early: HashMap<(u64, u32, u8, [u8; 32]), Msg>,
     guard: SignGuard,
     decided: bool,
@@ -247,11 +212,9 @@ impl Engine {
         }
     }
 
-    /// Starts the height after the last final block of the chain.
     pub fn start_height(&mut self, chain: &Chain, now_ms: u64) -> Vec<Action> {
         self.height = chain.height() + 1;
         self.member = chain.validators().contains(&self.key.public());
-        // after a restart: continue from the last signed round and keep the lock
         let (round, locked) = self.guard.resume(self.height);
         self.proposals.clear();
         self.blocks.clear();
@@ -277,7 +240,6 @@ impl Engine {
         out
     }
 
-    /// Brings back the locked block and the prevotes for it, so that it can be proposed again after a restart.
     fn restore_lock(&mut self, round: u32, x: Hash) {
         let Some((block, polka)) = self.guard.saved_lock(self.height, round).and_then(|b| decode_lock(b).ok()) else { return };
         if block.hash() != x {
@@ -291,7 +253,6 @@ impl Engine {
         self.valid = Some((round, x));
     }
 
-    /// A message from a validator.
     pub fn handle(&mut self, chain: &Chain, now_ms: u64, msg: Msg) -> Vec<Action> {
         let mut out = Vec::new();
         let h = msg_height(&msg);
@@ -307,7 +268,6 @@ impl Engine {
         out
     }
 
-    /// Keeps a message for a height we have not started. Only genuine messages from validators are stored.
     fn keep_early(&mut self, chain: &Chain, msg: Msg) {
         let h = msg_height(&msg);
         if h > chain.height() + EARLY_HEIGHTS {
@@ -330,15 +290,12 @@ impl Engine {
         }
     }
 
-    /// Enough validators are already working on the next height that at least one of them is honest.
     pub fn others_started(&self, chain: &Chain) -> bool {
         let next = chain.height() + 1;
         let who: HashSet<[u8; 32]> = self.early.keys().filter(|k| k.0 == next).map(|k| k.3).collect();
         who.len() >= one_honest(chain.validators().len())
     }
 
-    /// What this validator says right now, to be repeated while the height is not decided: messages can be lost.
-    /// Includes the prevotes that prove a block carried over from an earlier round, whoever cast them.
     pub fn current_messages(&self) -> Vec<Msg> {
         if self.decided {
             return vec![];
@@ -357,7 +314,6 @@ impl Engine {
         out
     }
 
-    /// A timeout started earlier through `Action::Timeout` has fired. Outdated ones are ignored.
     pub fn on_timeout(&mut self, chain: &Chain, now_ms: u64, height: u64, step: Step, round: u32) -> Vec<Action> {
         let mut out = Vec::new();
         if self.decided || height != self.height || round != self.round {
@@ -388,7 +344,7 @@ impl Engine {
 
     fn on_proposal(&mut self, chain: &Chain, now_ms: u64, p: Proposal) {
         if self.proposals.contains_key(&p.round) || p.round > self.round.saturating_add(PROPOSAL_ROUNDS_AHEAD) {
-            return; // the first proposal of a round wins
+            return;
         }
         if p.block.header.timestamp_ms > now_ms.saturating_add(MAX_DRIFT_MS) {
             return;
@@ -409,8 +365,6 @@ impl Engine {
         }
         let key = (v.voter.0, v.block);
         if let Some(have) = self.votes.get(&(v.round, v.kind)) {
-            // A second, different vote is kept only for a block we know. Without it, two honest validators that were told
-            // different things could never prove their locks to each other, and the network would stop.
             let second = have.keys().any(|k| k.0 == key.0) && !v.block.is_some_and(|x| self.blocks.contains_key(&x));
             if second || have.contains_key(&key) {
                 return;
@@ -432,7 +386,6 @@ impl Engine {
             self.votes.entry((self.round, kind)).or_default().insert((v.voter.0, v.block), v.clone());
             out.push(Action::Broadcast(Msg::Vote(v)));
         }
-        // our own precommit starts a timeout too: if all votes are lost, the round must still change
         if kind == Kind::Precommit && self.timers.insert((self.round, Step::Precommit)) {
             out.push(Action::Timeout { height: self.height, step: Step::Precommit, round: self.round });
         }
@@ -442,7 +395,6 @@ impl Engine {
         self.round = r;
         self.step = Step::Propose;
         if chain.proposer_for_round(self.height, r) == self.key.public() && self.guard.allow(self.height, r, PROPOSAL, self.locked) {
-            // if an earlier round had a quorum of prevotes for a block, propose the same block with that proof
             let p = match self.valid.and_then(|(vr, x)| self.blocks.get(&x).map(|b| (vr, b.clone()))) {
                 Some((vr, block)) => Proposal::new(&self.key, self.height, r, Some(vr), block),
                 None => Proposal::new(&self.key, self.height, r, None, chain.build_block(&self.key, now_ms)),
@@ -465,7 +417,6 @@ impl Engine {
         self.votes.get(&(round, kind)).map_or(0, |m| m.keys().map(|k| k.0).collect::<HashSet<_>>().len())
     }
 
-    /// The block with a quorum of prevotes in `round`, if we have the block itself.
     fn polka(&self, round: u32, q: usize) -> Option<Hash> {
         let map = self.votes.get(&(round, Kind::Prevote))?;
         let mut by: HashMap<Hash, usize> = HashMap::new();
@@ -477,7 +428,6 @@ impl Engine {
         by.into_iter().find(|(x, n)| *n >= q && self.blocks.contains_key(x)).map(|(x, _)| x)
     }
 
-    /// A block with a quorum of precommits in any round is final. The block itself is needed: without it we wait.
     fn try_decide(&self, q: usize) -> Option<Block> {
         for ((round, kind), map) in &self.votes {
             if *kind != Kind::Precommit {
@@ -503,7 +453,6 @@ impl Engine {
         None
     }
 
-    /// If enough validators vote in a later round that at least one of them is honest, go there without waiting.
     fn skip_round(&self, enough: usize) -> Option<u32> {
         let mut rounds: Vec<u32> = self.votes.keys().map(|(r, _)| *r).filter(|&r| r > self.round).collect();
         rounds.sort_unstable();
@@ -533,13 +482,11 @@ impl Engine {
             }
             let mut changed = false;
 
-            // The latest block that a quorum has prevoted for is the one to propose next. Votes may arrive late.
             let from = self.valid.map_or(0, |(vr, _)| vr + 1);
             if let Some(v) = (from..=self.round).rev().find_map(|r| Some((r, self.polka(r, q)?))) {
                 self.valid = Some(v);
             }
 
-            // there is a proposal: vote for it unless that contradicts our lock
             if self.step == Step::Propose {
                 if let Some((x, pol)) = self.proposals.get(&self.round).map(|p| (p.block.hash(), p.pol_round)) {
                     let vote: Option<Option<Hash>> = match pol {
@@ -549,7 +496,7 @@ impl Engine {
                                 let ok = self.locked.is_none_or(|(lr, l)| lr <= vr || l == x);
                                 Some(if ok { Some(x) } else { None })
                             } else {
-                                None // no quorum of prevotes from that round yet: wait
+                                None
                             }
                         }
                         Some(_) => Some(None),
@@ -580,7 +527,6 @@ impl Engine {
                 }
             }
 
-            // votes can be lost, so waiting for prevotes is always limited in time
             if self.step == Step::Prevote && self.timers.insert((self.round, Step::Prevote)) {
                 out.push(Action::Timeout { height: self.height, step: Step::Prevote, round: self.round });
             }
@@ -593,7 +539,6 @@ impl Engine {
 }
 
 impl Msg {
-    /// Binary form of a message, used between nodes.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         match self {
@@ -678,7 +623,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    /// Time is shared by all nodes in the tests; blocks get ts = max(NOW, head + 1).
     const NOW: u64 = 1_700_000_001_000;
 
     fn genesis(validators: &[PublicKey], rich: &Address) -> Genesis {
@@ -735,7 +679,6 @@ mod tests {
         dir: PathBuf,
     }
 
-    /// A network in memory. Messages arrive before timeouts: a timeout means time has passed and votes are missing.
     struct Net {
         nodes: Vec<Node>,
         msgs: VecDeque<(usize, Msg)>,
@@ -799,7 +742,6 @@ mod tests {
             }
         }
 
-        /// Processes events until every live node reaches `target` or no events are left.
         fn run(&mut self, target: u64, max_steps: usize) -> usize {
             let mut steps = 0;
             while steps < max_steps {
@@ -894,7 +836,6 @@ mod tests {
         net.submit_all(t);
     }
 
-    /// Four validators vote a fifth in, it takes part, and then they vote one of the first four out.
     #[test]
     fn validators_replace_one_of_them_without_an_administrator() {
         let all = keys(5);
@@ -904,7 +845,7 @@ mod tests {
         for k in &all {
             g.alloc.push(Alloc { address: k.address().to_string(), balance: "1".into() });
         }
-        g.governance_delay_ms = Some(3); // the simulation adds a millisecond per block
+        g.governance_delay_ms = Some(3);
         let mut net = Net::with_genesis("governance", copies, g.clone());
         let (new, old) = (all[4].public(), all[0].public());
         for k in &all[..3] {
@@ -918,7 +859,6 @@ mod tests {
         for n in &net.nodes {
             assert_eq!(n.chain.validators().last(), Some(&new));
         }
-        // the newcomer signs and proposes
         let (seen, made) = (1..=10)
             .filter_map(|h| net.nodes[1].chain.block(h))
             .fold((false, false), |(s, m), b| (s || b.commit.iter().any(|c| c.voter == new), m || b.header.proposer == new));
@@ -936,7 +876,6 @@ mod tests {
             assert_eq!(n.chain.block(20).unwrap().hash(), last.hash());
         }
         assert!(last.commit.iter().all(|c| c.voter != old), "a removed validator still signs");
-        // a node that reads the blocks from disk arrives at the same validators and the same state
         let (set, root) = (net.nodes[2].chain.validators().to_vec(), net.nodes[2].chain.state.root());
         let copy = tmp("governance-replay");
         std::fs::create_dir_all(&copy).unwrap();
@@ -946,7 +885,6 @@ mod tests {
         std::fs::remove_dir_all(copy).unwrap();
     }
 
-    /// A network can start with one validator that votes, and grow.
     #[test]
     fn one_validator_reaches_agreement_with_itself() {
         let alice = Keypair::generate();
@@ -968,7 +906,6 @@ mod tests {
         net.nodes[3].up = false;
         net.start();
         net.run(1, 50_000);
-        // the quorum of four is three: two live validators cannot finalize anything
         assert!(net.heights()[..2].iter().all(|&h| h == 0), "heights {:?}", net.heights());
     }
 
@@ -978,7 +915,6 @@ mod tests {
         let pubs: Vec<PublicKey> = ks.iter().map(|k| k.public()).collect();
         let alice = Keypair::generate();
         let mut net = Net::new("lock", ks, &alice.address());
-        // round 0 loses precommits but delivers prevotes: everyone locks on the block of round 0
         net.drop_msg = Some(drop_round0_precommits);
         net.start();
         net.run(1, 400_000);
@@ -1043,7 +979,6 @@ mod tests {
         let chain = Chain::open(&dir, genesis(&pubs, &Keypair::generate().address())).unwrap();
         let mut e = Engine::new(Keypair::generate(), SignGuard::memory());
         e.start_height(&chain, NOW);
-        // round 0 of height 1 belongs to ks[1]: a proposal from anyone else is dropped
         let blk = chain.build_block(&ks[2], NOW);
         e.handle(&chain, NOW, Msg::Proposal(Proposal::new(&ks[2], 1, 0, None, blk)));
         assert!(e.proposals.is_empty(), "accepted a proposal out of turn");
@@ -1136,8 +1071,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // ---------- Simulation: losses, restarts and a dishonest validator ----------
-
     struct Rng(u64);
     impl Rng {
         fn next(&mut self, n: u64) -> u64 {
@@ -1148,7 +1081,6 @@ mod tests {
         }
     }
 
-    /// Validators keep restarting during this time.
     const UNSTABLE_MS: u64 = 120_000;
 
     enum Ev {
@@ -1167,7 +1099,6 @@ mod tests {
         life: Vec<u32>,
         evil: Option<usize>,
         evil_key: Keypair,
-        /// Blocks seen by the dishonest validator, by height, and rounds it has already attacked.
         seen: HashMap<u64, Vec<Hash>>,
         attacked: HashSet<(u64, u32)>,
         ledger: Vec<Block>,
@@ -1247,7 +1178,6 @@ mod tests {
             self.act(i, acts);
         }
 
-        /// Votes for different blocks towards different validators, and two blocks at once when it is its turn to propose.
         fn attack(&mut self, m: &Msg) {
             let (h, r) = match m {
                 Msg::Proposal(p) => (p.height, p.round),
@@ -1285,7 +1215,6 @@ mod tests {
             }
         }
 
-        /// Runs until every honest validator reaches `target`. Returns the time it took, or `None` if two blocks became final at one height.
         fn run(&mut self, target: u64) -> Option<u64> {
             for i in 0..4 {
                 if self.evil != Some(i) {
@@ -1302,7 +1231,6 @@ mod tests {
                 match e {
                     Ev::Msg(i, m) if self.evil == Some(i) => self.attack(&m),
                     Ev::Msg(i, m) => {
-                        // a node that is behind downloads final blocks
                         if msg_height(&m) > self.nodes[i].chain.height() + 1 && self.rng.next(2) == 0 {
                             while let Some(b) = self.ledger.get(self.nodes[i].chain.height() as usize) {
                                 self.nodes[i].chain.connect(b, false).unwrap();
@@ -1352,8 +1280,6 @@ mod tests {
         }
     }
 
-    /// 20 % of messages are lost, validators restart every few seconds and, in most runs, one of the four is dishonest.
-    /// The network must never finalize two blocks at one height and must keep going.
     #[test]
     fn no_fork_and_no_halt_under_losses_restarts_and_a_dishonest_validator() {
         for seed in 1..=200u64 {
@@ -1362,8 +1288,6 @@ mod tests {
         }
     }
 
-    /// The same runs without the double-sign record do fork now and then, so the simulation is able to notice a fork.
-    /// Takes about a minute: `cargo test --release -- --ignored`.
     #[test]
     #[ignore]
     fn the_simulation_detects_forks_when_protection_is_off() {

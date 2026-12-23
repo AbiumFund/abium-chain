@@ -1,5 +1,3 @@
-//! Transactions and blocks of the Abium network.
-
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::crypto::{hash, Address, Hash, Keypair, PublicKey};
 use crate::gov::GovOp;
@@ -7,28 +5,19 @@ use crate::lock::Lock;
 use crate::mining::Proof;
 use crate::nft::NftOp;
 
-/// 1 ABM = 10^18 base units.
 pub const DECIMALS: u32 = 18;
 pub const UNIT: u128 = 10u128.pow(DECIMALS);
 pub const MEMO_MAX: usize = 256;
-/// Largest encoded transfer: fixed fields, memo with its length, signature.
 pub const MAX_TX_BYTES: usize = 1 + 4 + 8 + 32 + 20 + 16 + 16 + 2 + MEMO_MAX + 8 + 64;
-/// Consensus limit for the number of transfers in one block. Keeps the largest block below 5 MB.
 pub const MAX_BLOCK_TXS: u32 = 10_000;
 pub const TX_VERSION: u8 = 1;
-/// Transactions with an NFT action: the same fields, no memo, the action at the end.
 pub const TX_VERSION_NFT: u8 = 2;
-/// Votes of validators on the validator set, in the same form.
 pub const TX_VERSION_GOV: u8 = 3;
-/// Coins that the sender locks until later, in the same form.
 pub const TX_VERSION_LOCK: u8 = 4;
-/// Proofs of work for the reward pool, in the same form.
 pub const TX_VERSION_MINE: u8 = 5;
 pub const BLOCK_VERSION: u8 = 2;
-/// The first blocks of mainnet: made by its only validator, whose signature on the block is all there is. No votes.
 pub const BLOCK_VERSION_SOLO: u8 = 1;
 
-/// A transfer of ABM, signed by the sender. The sender's address follows from the public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
     pub chain_id: u32,
@@ -84,8 +73,6 @@ impl Transaction {
     pub fn sender(&self) -> Address {
         self.from.address()
     }
-    /// Everything the sender can no longer spend afterwards: amount, fee and coins that are being locked. A proof of work
-    /// takes nothing, its fee comes out of the reward.
     pub fn takes(&self) -> Option<u128> {
         if self.mine.is_some() {
             return Some(0);
@@ -137,7 +124,6 @@ impl SignedTx {
         };
         Ok(SignedTx { tx, sig: r.fixed()? })
     }
-    /// Transaction id: the hash of the whole signed record.
     pub fn id(&self) -> Hash {
         hash("tx", &self.encode())
     }
@@ -146,7 +132,6 @@ impl SignedTx {
     }
 }
 
-/// Block header, signed by the validator that built the block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
     pub version: u8,
@@ -196,8 +181,6 @@ impl Header {
     }
 }
 
-/// A validator's precommit for a block in `round`. A set of them is the commit certificate: the block is final with
-/// more than two thirds of the validators. It is not part of the block hash and does not change the block's id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitSig {
     pub voter: PublicKey,
@@ -262,7 +245,6 @@ impl Block {
     }
 }
 
-/// Merkle root (BLAKE3, separate domains for leaves and nodes; an odd node moves up unchanged).
 pub fn merkle_root(leaves: &[Hash]) -> Hash {
     if leaves.is_empty() {
         return hash("merkle-empty", &[]);
@@ -286,7 +268,6 @@ pub fn merkle_root(leaves: &[Hash]) -> Hash {
     level[0]
 }
 
-/// Amount in ABM as text: "1.5", without losing precision.
 pub fn fmt_abm(units: u128) -> String {
     let whole = units / UNIT;
     let frac = units % UNIT;
@@ -297,7 +278,6 @@ pub fn fmt_abm(units: u128) -> String {
     format!("{whole}.{}", f.trim_end_matches('0'))
 }
 
-/// "1.5" to base units. At most 18 digits after the point.
 pub fn parse_abm(s: &str) -> Option<u128> {
     let s = s.trim();
     let (w, f) = s.split_once('.').unwrap_or((s, ""));

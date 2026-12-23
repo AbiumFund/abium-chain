@@ -1,9 +1,3 @@
-//! Random and damaged input for everything that reads bytes from strangers: transactions, blocks, messages between
-//! validators, addresses, amounts and RPC requests. Two things must hold: nothing panics, and whatever is accepted
-//! encodes to exactly the bytes that came in, so that there is only one form of every value.
-//!
-//!     ABIUM_FUZZ_SECONDS=60 cargo test --release fuzz        ABIUM_FUZZ_SEED=… repeats a run
-
 use crate::chain::{Alloc, Chain, Genesis};
 use crate::codec::{to_hex, DecodeError};
 use crate::consensus::{sign_vote, Kind, Msg, Proposal};
@@ -18,7 +12,6 @@ use crate::types::{fmt_abm, parse_abm, Block, CommitSig, SignedTx, Transaction, 
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-/// Small generator (splitmix64), so that a run can be repeated from its seed.
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -45,7 +38,6 @@ fn rng(name: &str) -> Rng {
     Rng(seed)
 }
 
-/// Damages valid bytes in one to four places.
 fn damage(r: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
     let mut b = r.pick(seeds).clone();
     for _ in 0..=r.below(4) {
@@ -59,13 +51,11 @@ fn damage(r: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
             5 if !b.is_empty() => {
                 b.remove(at);
             }
-            // a piece of another message in the middle of this one
             6 => {
                 let other = r.pick(seeds).clone();
                 let from = r.below(other.len());
                 b.splice(at..at, other[from..].iter().copied().take(64));
             }
-            // a long length field
             7 => {
                 b.splice(at..at, [0xff, 0xff, 0xff, 0xff, 0x0f]);
             }
@@ -146,7 +136,6 @@ fn blocks(k: &Keypair) -> Vec<Block> {
     vec![b, old, c.build_block(k, 5000)]
 }
 
-/// Runs until the time is up. `read` returns the encoding of what it has accepted.
 fn hammer(name: &str, seeds: Vec<Vec<u8>>, read: impl Fn(&[u8]) -> Result<Vec<u8>, DecodeError>) {
     for s in &seeds {
         assert!(read(s).ok().as_ref() == Some(s), "{name}: a valid message was refused or changed");
@@ -193,7 +182,6 @@ fn fuzz_messages_between_validators() {
     hammer("messages", all.iter().map(|w| w.encode()).collect(), |b| Wire::decode(b).map(|w| w.encode()));
 }
 
-/// Found by the test below: 38 bytes with a character across the place where the checksum begins stopped the node.
 #[test]
 fn an_address_cut_inside_a_character_is_only_an_error() {
     for n in 0..=40 {

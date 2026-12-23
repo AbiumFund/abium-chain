@@ -3,7 +3,7 @@ on:
   push:
   pull_request:
   schedule:
-    - cron: "17 4 * * 1" # new advisories appear without a change here
+    - cron: "17 4 * * 1"
 permissions:
   contents: read
 jobs:
@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2 # known vulnerabilities, licenses, sources: see deny.toml
+      - uses: EmbarkStudios/cargo-deny-action@v2
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20

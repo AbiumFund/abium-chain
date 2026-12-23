@@ -1,8 +1,3 @@
-//! Following the network over RPC: for full nodes without a validator key, and for future validators until they join.
-//! Downloads blocks from any RPC endpoint and checks everything itself: the certificate signed by the validators, every
-//! signature, every balance and the state root. An endpoint can stay silent or lag behind, but it cannot make this node
-//! accept a false block.
-
 use crate::client;
 use crate::codec::{from_hex, to_hex};
 use crate::rpc::{self, Shared};
@@ -11,14 +6,9 @@ use serde_json::json;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// Matches the limit of `abm_getRawBlocks`.
 const BATCH: u64 = 100;
-/// How far ahead of our clock a block may be dated. Validators allow each other 10 seconds; the rest is for clocks of
-/// full nodes that are a little off.
 const MAX_AHEAD_MS: u64 = 5 * 60 * 1000;
 
-/// The endpoint keeps its queue in memory only and forgets it when it restarts. So everything that has not reached a
-/// block is sent again from time to time, and right after a lost connection.
 const RESEND: Duration = Duration::from_secs(30);
 const RESEND_MAX: usize = 200;
 
@@ -47,7 +37,6 @@ pub fn run(chain: Shared, urls: Vec<String>) {
     }
 }
 
-/// One exchange with the endpoint. Returns how many new blocks were verified and saved.
 fn step(chain: &Shared, url: &str, checked: &mut bool, resend: &mut Instant) -> Result<usize, String> {
     let again = Instant::now() >= *resend;
     let (ours, from, relay) = {
@@ -65,7 +54,6 @@ fn step(chain: &Shared, url: &str, checked: &mut bool, resend: &mut Instant) -> 
     }
     for t in relay {
         if let Err(e) = client::call(url, "abm_sendTx", json!([to_hex(&t.encode())])) {
-            // refused, or is nobody there? In the second case everything is sent again later
             client::call(url, "abm_height", json!([]))?;
             if !again {
                 eprintln!("abium: transaction not relayed: {e}");
@@ -84,7 +72,6 @@ fn step(chain: &Shared, url: &str, checked: &mut bool, resend: &mut Instant) -> 
     }
     not_from_the_future(&mut blocks, rpc::now_ms())?;
     let mut c = rpc::write(chain);
-    // a validator gets blocks from its peers as well: skip those that have arrived meanwhile
     let have = c.height();
     blocks.retain(|b| b.header.height > have);
     if !blocks.is_empty() {
@@ -93,9 +80,6 @@ fn step(chain: &Shared, url: &str, checked: &mut bool, resend: &mut Instant) -> 
     Ok(blocks.len())
 }
 
-/// Keeps the blocks whose time has come. Locked coins and votes on the validators wait for the time in the blocks, so
-/// validators acting together could end any waiting period by moving that time ahead. Nodes that follow do not go along:
-/// they stop before such a block and say so.
 fn not_from_the_future(blocks: &mut Vec<Block>, now: u64) -> Result<(), String> {
     let limit = now.saturating_add(MAX_AHEAD_MS);
     let Some(i) = blocks.iter().position(|b| b.header.timestamp_ms > limit) else { return Ok(()) };

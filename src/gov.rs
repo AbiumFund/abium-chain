@@ -1,11 +1,3 @@
-//! Who the validators are, and how that changes. There is no administrator key: validators are added and removed only
-//! by votes of the validators themselves.
-//!
-//! A change needs votes of more than two thirds of the current validators, the same majority that makes a block final.
-//! Once it has them, it waits for the delay of the network, seven days by default, so that everyone sees it coming. If
-//! votes are withdrawn meanwhile and the majority is gone, the change is off. At most one change takes effect per block,
-//! and the new set is in force from the next block on.
-
 use crate::codec::{DecodeError, Reader, Writer};
 use crate::consensus::quorum;
 use crate::crypto::{hash, Hash, PublicKey};
@@ -14,22 +6,15 @@ use crate::types::Transaction;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFAULT_DELAY_MS: u64 = 7 * 24 * 3600 * 1000;
-/// A proposal that has not found its majority by then is forgotten.
 pub const EXPIRE_MS: u64 = 30 * 24 * 3600 * 1000;
 pub const MAX_VALIDATORS: usize = 100;
-/// Removing never leaves fewer than this: with four validators the network survives the loss of one, with three it does not.
 pub const MIN_AFTER_REMOVAL: usize = 4;
-/// How many proposals one validator can support at a time.
 pub const MAX_OPEN_VOTES: usize = 10;
 
-/// What a version 3 transaction does. The recipient is the sender, the amount is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GovOp {
-    /// The validator that joins or leaves.
     pub key: PublicKey,
-    /// true: to add it, false: to remove it.
     pub add: bool,
-    /// true: take back an earlier vote for this change.
     pub withdraw: bool,
 }
 
@@ -65,15 +50,11 @@ impl GovOp {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Proposal {
-    /// Validators in favour. Only current ones: whoever leaves the set takes their votes along.
     pub votes: BTreeSet<[u8; 32]>,
-    /// Time of the block with the first vote.
     pub opened: u64,
-    /// When the change takes effect. Set as long as the majority stands.
     pub at: Option<u64>,
 }
 
-/// A change that has taken effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Change {
     pub key: PublicKey,
@@ -85,7 +66,6 @@ pub struct Governance {
     validators: Vec<PublicKey>,
     delay_ms: u64,
     open: BTreeMap<([u8; 32], bool), Proposal>,
-    /// There has been at least one vote. Until then the state root is the same as before governance existed.
     touched: bool,
 }
 
@@ -112,13 +92,11 @@ impl Governance {
     pub fn proposals(&self) -> impl Iterator<Item = (PublicKey, bool, &Proposal)> {
         self.open.iter().map(|((k, add), p)| (PublicKey(*k), *add, p))
     }
-    /// Validators and those who are about to join: the keys that other validators accept connections from.
     pub fn expected(&self) -> Vec<PublicKey> {
         let soon = self.proposals().filter(|(_, add, p)| *add && p.at.is_some()).map(|(k, ..)| k);
         self.validators.iter().copied().chain(soon).collect()
     }
 
-    /// Can this change be made to the current set at all?
     fn possible(&self, key: &PublicKey, add: bool) -> Result<(), TxError> {
         match (add, self.is_validator(key)) {
             (true, true) => Err(err("this key is already a validator")),
@@ -129,7 +107,6 @@ impl Governance {
         }
     }
 
-    /// Checks the action of a transaction without changing anything. Transactions without an action always pass.
     pub fn check(&self, t: &Transaction) -> Result<(), TxError> {
         let Some(op) = &t.gov else { return Ok(()) };
         if t.nft.is_some() || t.to != t.sender() || t.amount != 0 || !t.memo.is_empty() {
@@ -155,7 +132,6 @@ impl Governance {
         Ok(())
     }
 
-    /// Records a vote that has passed `check`. Consequences follow in `end_block`.
     pub fn apply(&mut self, t: &Transaction) {
         let Some(op) = &t.gov else { return };
         self.touched = true;
@@ -169,7 +145,6 @@ impl Governance {
         }
     }
 
-    /// Runs after the transactions of every block, with the block's time. Returns the change that has taken effect.
     pub fn end_block(&mut self, now: u64) -> Option<Change> {
         if self.open.is_empty() {
             return None;
@@ -183,12 +158,10 @@ impl Governance {
         }
         self.open.retain(|_, p| !p.votes.is_empty() && (p.at.is_some() || now < p.opened.saturating_add(EXPIRE_MS)));
 
-        // the earliest change that is due; one per block, because the next one needs a majority of the new set
         let due = self.open.iter().filter_map(|(id, p)| p.at.filter(|at| *at <= now).map(|at| (at, *id))).min();
         let done = due.and_then(|(_, id)| {
             self.open.remove(&id);
             let change = Change { key: PublicKey(id.0), add: id.1 };
-            // the set may have changed since the vote
             self.possible(&change.key, change.add).ok()?;
             if change.add {
                 self.validators.push(change.key);
@@ -209,7 +182,6 @@ impl Governance {
         done
     }
 
-    /// Hash of the set and of everything that is being voted on. None as long as nobody has ever voted.
     pub fn root(&self) -> Option<Hash> {
         if !self.touched {
             return None;
@@ -300,7 +272,6 @@ mod tests {
     fn a_validator_joins_after_two_thirds_and_a_week() {
         let (v, new, stranger) = (keys(4), Keypair::generate(), Keypair::generate());
         let mut w = World::new(&v, &[&new, &stranger]);
-        // neither a stranger nor the candidate has a say
         for k in [&stranger, &new] {
             assert_eq!(w.vote(k, new.public(), true), Err(err("only validators vote on the validator set")));
         }
@@ -319,7 +290,6 @@ mod tests {
         assert_eq!(w.set(), old);
         assert_eq!(w.block(1), Some(Change { key: new.public(), add: true }));
         assert_eq!(w.set(), [old, vec![new.public()]].concat());
-        // now it is one of them: it has a vote, and the majority counts it in
         assert_eq!(w.s.governance().needed(), 4);
         w.vote(&new, stranger.public(), true).unwrap();
         assert_eq!(w.vote(&new, new.public(), true), Err(err("this key is already a validator")));
@@ -353,11 +323,9 @@ mod tests {
         w.withdraw(&v[1], new.public(), true).unwrap();
         assert_eq!(w.withdraw(&v[1], new.public(), true), Err(err("there is no such vote to withdraw")));
         assert_eq!(w.block(2 * DAY), None);
-        // a new majority starts a new week
         w.vote(&v[3], new.public(), true).unwrap();
         assert_eq!(w.block(1000), None);
         assert_eq!(w.at(new.public(), true), Some(w.now + WEEK));
-        // withdrawn in the very block that would have made the change
         w.withdraw(&v[3], new.public(), true).unwrap();
         assert_eq!(w.block(WEEK), None);
         assert_eq!(w.set().len(), 4);
@@ -373,7 +341,6 @@ mod tests {
             w.vote(&v[i], out, false).unwrap();
         }
         w.block(1000);
-        // the one that leaves votes for somebody else meanwhile
         for i in [1, 0, 2] {
             w.vote(&v[i], a.public(), true).unwrap();
         }
@@ -411,7 +378,6 @@ mod tests {
         }
         w.block(1000);
         assert!(w.block(WEEK).is_some());
-        // three votes are no longer more than two thirds of five
         for _ in 0..3 {
             assert_eq!(w.block(WEEK), None);
         }
@@ -432,7 +398,6 @@ mod tests {
             assert!(w.send(&t.sign(&v[0])).is_err());
         }
         assert!(w.vote(&v[0], PublicKey([2; 32]), true).is_err() || PublicKey([2; 32]).is_valid());
-        // the same transfer with and without governance: the root tells them apart
         let mut plain = World::new(&v, &[]);
         plain.s = w.s.clone();
         w.vote(&v[0], new.public(), true).unwrap();
